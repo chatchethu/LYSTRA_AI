@@ -5,11 +5,12 @@ import { useToast } from "./ToastContext";
 
 interface CopyButtonProps {
   text: string;
+  label?: string;
   className?: string;
   showToastNotification?: boolean;
 }
 
-export function CopyButton({ text, className, showToastNotification = true }: CopyButtonProps) {
+export function CopyButton({ text, label, className, showToastNotification = true }: CopyButtonProps) {
   const [isCopied, setIsCopied] = useState(false);
   const { showToast } = useToast();
 
@@ -43,7 +44,7 @@ export function CopyButton({ text, className, showToastNotification = true }: Co
       )}
     >
       {isCopied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-      {isCopied && <span>Copied</span>}
+      {isCopied ? <span>Copied</span> : (label ? <span>{label}</span> : null)}
     </button>
   );
 }

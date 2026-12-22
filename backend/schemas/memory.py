@@ -37,5 +37,6 @@ class MemoryResponse(MemoryBase):
     user_id: UUID
     created_at: datetime
     updated_at: datetime
-    
+    embedding: Optional[list[float]] = Field(default=None, exclude=True)
+
     model_config = {"from_attributes": True, "populate_by_name": True}

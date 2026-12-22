@@ -1,5 +1,6 @@
 from typing import Any, AsyncGenerator, Protocol
 import asyncio
+import time
 import structlog
 
 # Top-level imports — moved out of hot-path functions (Fix #7).
@@ -13,6 +14,11 @@ class LLMProvider(Protocol):
         ...
 
     async def stream(self, messages: list[dict], model: str | None = None, **kwargs) -> AsyncGenerator[str, None]:
+        ...
+
+    async def stream_with_tools(
+        self, messages: list[dict], tools: list[dict], model: str | None = None, **kwargs
+    ) -> AsyncGenerator[dict, None]:
         ...
 
     async def embed(self, text: str, model: str | None = None, **kwargs) -> list[float]:
@@ -50,11 +56,9 @@ class CircuitBreaker:
 
     def record_failure(self) -> None:
         self.failures += 1
-        self.last_failure_time = asyncio.get_event_loop().time()
+        self.last_failure_time = time.monotonic()
         if self.failures >= self.failure_threshold:
             self.state = "OPEN"
-        # If the trial call in HALF_OPEN failed, the trial lock must be released
-        # so a future recovery window can try again.
         self._half_open_trial_in_flight = False
 
     def record_success(self) -> None:
@@ -62,22 +66,22 @@ class CircuitBreaker:
         self.state = "CLOSED"
         self._half_open_trial_in_flight = False
 
+    def release_trial(self) -> None:
+        """Release the HALF_OPEN trial slot if a call was cancelled or exited early."""
+        self._half_open_trial_in_flight = False
+
     def can_execute(self) -> bool:
         if self.state == "CLOSED":
             return True
         if self.state == "OPEN":
-            elapsed = asyncio.get_event_loop().time() - self.last_failure_time
+            elapsed = time.monotonic() - self.last_failure_time
             if elapsed > self.recovery_timeout:
-                # Fix #5: transition to HALF_OPEN and allow exactly ONE trial call through.
-                # Concurrent callers that race here after the timeout will see
-                # _half_open_trial_in_flight=True and be rejected until the trial resolves.
                 self.state = "HALF_OPEN"
                 if not self._half_open_trial_in_flight:
                     self._half_open_trial_in_flight = True
                     return True
                 return False
             return False
-        # HALF_OPEN: only one trial at a time
         if self.state == "HALF_OPEN":
             if not self._half_open_trial_in_flight:
                 self._half_open_trial_in_flight = True
@@ -105,7 +109,7 @@ class LLMGateway:
         self._semaphore = asyncio.Semaphore(max_concurrency)
         self._circuit_breakers: dict[str, CircuitBreaker] = {}
         self.token_accountant = TokenAccountant()
-        self.max_retries = 2
+        self.max_retries = 1
         self.timeout_seconds = 500.0
         # Fix #6: overall deadline budget across all model attempts and retries.
         # With local Llama 3.2 routinely taking 80-250s per call, the old 120s cap
@@ -181,12 +185,9 @@ class LLMGateway:
 
         settings = get_settings()
         if not model:
-            # check operation name (it might be passed as an argument or we infer it)
-            # In stream it is not passed as an argument named operation, so we check if the function is embed
-            # But wait, stream is only for chat.
-            if "operation" in locals() and locals().get("operation") == "embed":
+            if operation == "embed":
                 primary_model = settings.OLLAMA_EMBEDDING_MODEL
-            elif "operation" in locals() and locals().get("operation") == "vision":
+            elif operation == "vision":
                 primary_model = settings.OLLAMA_VISION_MODEL
             else:
                 primary_model = settings.OLLAMA_CHAT_MODEL
@@ -195,34 +196,30 @@ class LLMGateway:
         fallback_model = self._router.get_fallback_model(primary_model) if self._router else None
 
         models_to_try = [(primary_model, False)]
-        if fallback_model:
+        if fallback_model and fallback_model != primary_model:
             models_to_try.append((fallback_model, True))
 
         last_error: Exception | None = None
-
-        # Fix #1 (latency mislabeling): track total elapsed time from before the outer
-        # model loop, not from inside the inner retry loop. The inner `start_time` is
-        # only used for per-attempt latency on the success path.
-        total_start_time = asyncio.get_event_loop().time()
-
-        # Fix #6: enforce a hard deadline across ALL model attempts and retries combined.
+        total_start_time = time.monotonic()
         deadline = total_start_time + self.total_deadline_seconds
 
         for current_model, is_fallback in models_to_try:
             cb = self._get_circuit_breaker(current_model)
-            if not cb.can_execute():
-                self.logger.warning("circuit_breaker_open", model=current_model)
-                last_error = CircuitBreakerOpenException(f"Circuit breaker open for {current_model}")
-                continue
 
             for attempt in range(self.max_retries + 1):
-                # Fix #6: check remaining budget before each attempt
-                remaining = deadline - asyncio.get_event_loop().time()
+                remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     self.logger.warning("llm_total_deadline_exceeded", operation=operation)
                     break
 
-                attempt_start = asyncio.get_event_loop().time()
+                if not cb.can_execute():
+                    self.logger.warning("circuit_breaker_open", model=current_model)
+                    last_error = CircuitBreakerOpenException(f"Circuit breaker open for {current_model}")
+                    break
+
+                attempt_start = time.monotonic()
+                trial_resolved = False
+                llm_usage_var.set(None)
                 try:
                     async with self._semaphore:
                         provider_kwargs = {
@@ -231,15 +228,15 @@ class LLMGateway:
                             "task_id": task_id,
                             "operation": operation,
                         }
-                        # Use the smaller of per-attempt timeout and remaining budget
                         effective_timeout = min(self.timeout_seconds, remaining)
                         result = await asyncio.wait_for(
                             func(model=current_model, **provider_kwargs),
                             timeout=effective_timeout,
                         )
 
-                    latency = asyncio.get_event_loop().time() - attempt_start
+                    latency = time.monotonic() - attempt_start
                     cb.record_success()
+                    trial_resolved = True
 
                     usage = llm_usage_var.get() or {}
                     self._log_telemetry(
@@ -254,27 +251,35 @@ class LLMGateway:
                     )
                     return result
 
+                except asyncio.CancelledError:
+                    raise
+
                 except asyncio.TimeoutError as e:
                     last_error = e
                     cb.record_failure()
+                    trial_resolved = True
                     self.logger.warning("llm_request_timeout", attempt=attempt, model=current_model)
 
                 except Exception as e:
                     last_error = e
                     cb.record_failure()
+                    trial_resolved = True
                     self.logger.warning(
                         "llm_request_error",
                         error=str(e),
                         attempt=attempt,
                         model=current_model,
                     )
+                finally:
+                    if not trial_resolved:
+                        cb.release_trial()
 
                 if attempt < self.max_retries:
                     await asyncio.sleep(2 ** attempt)
 
-        # Fix #1: failure-path latency now correctly reflects total elapsed wall time,
-        # not just the last attempt's duration.
-        total_latency = asyncio.get_event_loop().time() - total_start_time
+        total_latency = time.monotonic() - total_start_time
+        if last_error is None:
+            last_error = RuntimeError(f"LLM operation '{operation}' failed with no captured exception")
         self._log_telemetry(
             level="error",
             operation=operation,
@@ -304,26 +309,16 @@ class LLMGateway:
         task_id = kwargs.pop("task_id", None)
 
         settings = get_settings()
-        if not model:
-            # check operation name (it might be passed as an argument or we infer it)
-            # In stream it is not passed as an argument named operation, so we check if the function is embed
-            # But wait, stream is only for chat.
-            if "operation" in locals() and locals().get("operation") == "embed":
-                primary_model = settings.OLLAMA_EMBEDDING_MODEL
-            elif "operation" in locals() and locals().get("operation") == "vision":
-                primary_model = settings.OLLAMA_VISION_MODEL
-            else:
-                primary_model = settings.OLLAMA_CHAT_MODEL
-        else:
-            primary_model = model
+        primary_model = model or settings.OLLAMA_CHAT_MODEL
         fallback_model = self._router.get_fallback_model(primary_model) if self._router else None
 
         models_to_try = [(primary_model, False)]
-        if fallback_model:
+        if fallback_model and fallback_model != primary_model:
             models_to_try.append((fallback_model, True))
 
         last_error: Exception | None = None
-        total_start_time = asyncio.get_event_loop().time()
+        total_start_time = time.monotonic()
+        chunks_yielded = 0
 
         for current_model, is_fallback in models_to_try:
             cb = self._get_circuit_breaker(current_model)
@@ -339,14 +334,18 @@ class LLMGateway:
                 "operation": "stream",
             }
 
-            attempt_start = asyncio.get_event_loop().time()
+            attempt_start = time.monotonic()
+            trial_resolved = False
+            llm_usage_var.set(None)
             try:
                 async with self._semaphore:
                     async for chunk in self._provider.stream(messages, current_model, **provider_kwargs):
+                        chunks_yielded += 1
                         yield chunk
 
-                latency = asyncio.get_event_loop().time() - attempt_start
+                latency = time.monotonic() - attempt_start
                 cb.record_success()
+                trial_resolved = True
                 usage = llm_usage_var.get() or {}
                 self._log_telemetry(
                     level="info",
@@ -360,22 +359,28 @@ class LLMGateway:
                 )
                 return  # stream completed successfully — do not try fallback
 
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
                 last_error = e
                 cb.record_failure()
+                trial_resolved = True
                 self.logger.warning(
                     "llm_stream_error",
                     error=str(e),
                     model=current_model,
-                    trying_fallback=bool(fallback_model and not is_fallback),
+                    chunks_yielded=chunks_yielded,
+                    trying_fallback=bool(fallback_model and not is_fallback and chunks_yielded == 0),
                 )
-                # If there's a fallback model, continue the loop to try it.
-                # If this was already the fallback (or there is none), fall through to raise.
-                if is_fallback or not fallback_model:
+                if chunks_yielded > 0 or is_fallback or not fallback_model or fallback_model == primary_model:
                     break
+            finally:
+                if not trial_resolved:
+                    cb.release_trial()
 
-        # All models exhausted — log total elapsed and re-raise
-        total_latency = asyncio.get_event_loop().time() - total_start_time
+        total_latency = time.monotonic() - total_start_time
+        if last_error is None:
+            last_error = RuntimeError("LLM stream failed with no captured exception")
         self._log_telemetry(
             level="error",
             operation="stream",
@@ -387,6 +392,72 @@ class LLMGateway:
             error=str(last_error),
         )
         raise last_error
+
+    async def stream_with_tools(
+        self, messages: list[dict], tools: list[dict], model: str | None = None, **kwargs
+    ) -> AsyncGenerator[dict, None]:
+        """Stream a chat turn with native tool calling, semaphore, circuit breaker, and telemetry."""
+        request_id = kwargs.pop("request_id", None)
+        task_id = kwargs.pop("task_id", None)
+
+        settings = get_settings()
+        primary_model = model or settings.OLLAMA_CHAT_MODEL
+        cb = self._get_circuit_breaker(primary_model)
+        if not cb.can_execute():
+            self.logger.warning("circuit_breaker_open", model=primary_model)
+            raise CircuitBreakerOpenException(f"Circuit breaker open for {primary_model}")
+
+        provider_kwargs = {
+            **kwargs,
+            "request_id": request_id,
+            "task_id": task_id,
+            "operation": "stream_with_tools",
+        }
+
+        attempt_start = time.monotonic()
+        trial_resolved = False
+        llm_usage_var.set(None)
+        try:
+            async with self._semaphore:
+                async for evt in self._provider.stream_with_tools(
+                    messages, tools, primary_model, **provider_kwargs
+                ):
+                    yield evt
+
+            latency = time.monotonic() - attempt_start
+            cb.record_success()
+            trial_resolved = True
+            usage = llm_usage_var.get() or {}
+            self._log_telemetry(
+                level="info",
+                operation="stream_with_tools",
+                primary_model=primary_model,
+                model=primary_model,
+                is_fallback=False,
+                latency_ms=latency,
+                usage=usage,
+                error=None,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            latency = time.monotonic() - attempt_start
+            cb.record_failure()
+            trial_resolved = True
+            self._log_telemetry(
+                level="error",
+                operation="stream_with_tools",
+                primary_model=primary_model,
+                model=primary_model,
+                is_fallback=False,
+                latency_ms=latency,
+                usage={},
+                error=str(e),
+            )
+            raise
+        finally:
+            if not trial_resolved:
+                cb.release_trial()
 
     async def embed(self, text: str, model: str | None = None, **kwargs) -> list[float]:
         async def _do_embed(model, **kw):

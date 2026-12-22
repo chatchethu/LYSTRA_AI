@@ -1,8 +1,10 @@
 import re
+import asyncio
 import hashlib
 import structlog
 from datetime import datetime, timezone, timedelta
 from typing import List, Optional
+from backend.config import get_settings
 from .schemas import MemoryObject, MemoryType, MemorySource, MemoryStatus
 from .memory_classifier import MemoryClassifier
 
@@ -26,15 +28,50 @@ class MemoryExtractor:
         self.max_context_history_bonus_turns = max_context_history_bonus_turns
         self.explicit_confidence = explicit_confidence
 
+    @staticmethod
+    def _passes_luhn(digits: str) -> bool:
+        total = 0
+        reverse = digits[::-1]
+        for idx, ch in enumerate(reverse):
+            n = ord(ch) - 48
+            if idx % 2 == 1:
+                n *= 2
+                if n > 9:
+                    n -= 9
+            total += n
+        return total % 10 == 0
+
     def _contains_pii(self, text: str) -> bool:
-        """Secondary defense-in-depth against sensitive PII data."""
-        # Simple regex checks for CC, SSN, Phone numbers
-        cc_pattern = r"\b(?:\d[ -]*?){13,16}\b"
-        ssn_pattern = r"\b\d{3}-\d{2}-\d{4}\b"
-        # 10+ digit phone numbers loosely
-        phone_pattern = r"\b\+?\d{1,3}[-.\s]?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b"
-        
-        if re.search(cc_pattern, text) or re.search(ssn_pattern, text) or re.search(phone_pattern, text):
+        """Defense-in-depth detector for sensitive PII, secrets, and credentials."""
+        if not text:
+            return False
+        # Email addresses
+        if re.search(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", text):
+            return True
+        # SSN (US)
+        if re.search(r"\b\d{3}-\d{2}-\d{4}\b", text):
+            return True
+        # Aadhaar (India: 12 digits grouped 4-4-4)
+        if re.search(r"\b\d{4}[ -]\d{4}[ -]\d{4}\b", text):
+            return True
+        # PAN (India: AAAAA9999A)
+        if re.search(r"\b[A-Z]{5}\d{4}[A-Z]\b", text):
+            return True
+        # Common API keys / tokens
+        if re.search(r"\b(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})\b", text):
+            return True
+        # Explicit password / secret assignments
+        if re.search(r"\b(?:password|passwd|pwd|api[_ -]?key|secret[_ -]?key)\s*(?:is|=|:)\s*\S{4,}", text, re.IGNORECASE):
+            return True
+        # Credit card numbers (13-19 digits, verified with Luhn checksum to avoid false positives)
+        for match in re.finditer(r"\b(?:\d[ -]*?){13,19}\b", text):
+            digits = re.sub(r"\D", "", match.group(0))
+            if 13 <= len(digits) <= 19 and self._passes_luhn(digits):
+                return True
+        # 10+ digit phone numbers
+        if re.search(r"\b(?:\+\d{1,3}[-.\s]?)?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}\b", text):
+            return True
+        if re.search(r"(?<!\d)\+?\d{10,13}(?!\d)", text):
             return True
         return False
 
@@ -112,3 +149,254 @@ class MemoryExtractor:
             source=source,
             status=initial_status
         )
+
+    _ORGANIC_ALLOWED_TYPES = {
+        "identity_name": MemoryType.IDENTITY_NAME,
+        "identity_other": MemoryType.IDENTITY_OTHER,
+        "preference": MemoryType.PREFERENCE,
+        "communication_preference": MemoryType.COMMUNICATION,
+        "ongoing_project": MemoryType.PROJECT,
+        "recurring_task": MemoryType.RECURRING_TASK,
+        "useful_context": MemoryType.CONTEXT,
+        "temporary_information": MemoryType.TEMPORARY,
+    }
+
+    _TRANSIENT_PREFIXES = (
+        "user wants to know",
+        "user asked",
+        "user is asking",
+        "user wants to check",
+        "user wants to find",
+        "user wants to explain",
+        "user wants to summarize",
+        "user wants to learn about today",
+        "user requested",
+    )
+
+    @staticmethod
+    def _default_importance_for_type(mem_type: MemoryType) -> float:
+        return {
+            MemoryType.IDENTITY_NAME: 0.95,
+            MemoryType.IDENTITY_OTHER: 0.85,
+            MemoryType.COMMUNICATION: 0.85,
+            MemoryType.PREFERENCE: 0.80,
+            MemoryType.PROJECT: 0.80,
+            MemoryType.CONTEXT: 0.65,
+            MemoryType.RECURRING_TASK: 0.60,
+            MemoryType.TEMPORARY: 0.45,
+        }.get(mem_type, 0.60)
+
+    def _parse_memory_type(self, raw_type: object) -> MemoryType:
+        key = str(raw_type or "").strip().lower()
+        return self._ORGANIC_ALLOWED_TYPES.get(key, MemoryType.CONTEXT)
+
+    def _sanitize_fact_text(self, item: object) -> Optional[str]:
+        if not isinstance(item, str):
+            return None
+        fact = item.strip()
+        fact_norm = re.sub(r"\s+", " ", fact.lower().rstrip("."))
+        if len(fact) < 6 or fact_norm in {"none", "null", "[]"} or "no personal facts" in fact_norm:
+            return None
+        if any(fact_norm.startswith(p) for p in self._TRANSIENT_PREFIXES):
+            return None
+        if self._contains_pii(fact):
+            return None
+        return fact[:500]
+
+    async def extract_memory_operations(
+        self,
+        user_id: str,
+        message: str,
+        existing_memories: Optional[List[MemoryObject]] = None,
+    ) -> List[dict]:
+        """
+        Compare a new user message against existing active memories and return
+        validated CRUD memory operations:
+          - {"action": "ADD", "target_id": None, "memory": MemoryObject}
+          - {"action": "UPDATE", "target_id": "<existing id>", "memory": MemoryObject}
+          - {"action": "DELETE", "target_id": "<existing id>", "memory": None}
+        """
+        import json
+
+        cleaned_msg = (message or "").strip()[:2000]
+        if len(cleaned_msg) < 4 or self._contains_pii(cleaned_msg):
+            return []
+
+        existing_list = list(existing_memories or [])[:20]
+        existing_by_id = {str(m.id): m for m in existing_list if getattr(m, "id", None)}
+        existing_norm = {
+            re.sub(r"\s+", " ", str(m.value).strip().lower().rstrip("."))
+            for m in existing_list
+            if getattr(m, "value", None)
+        }
+        existing_payload = (
+            json.dumps(
+                [
+                    {
+                        "id": str(m.id),
+                        "type": m.type.value if hasattr(m.type, "value") else str(m.type),
+                        "fact": str(m.value)[:250],
+                    }
+                    for m in existing_list
+                    if getattr(m, "id", None) and getattr(m, "value", None)
+                ],
+                ensure_ascii=False,
+            )
+            if existing_list
+            else "[]"
+        )
+
+        fast_model = getattr(get_settings(), "MEMORY_LLM_MODEL", "qwen3:4b")
+        allowed_types_str = ", ".join(self._ORGANIC_ALLOWED_TYPES.keys())
+        prompt = (
+            "You are a strict long-term memory manager for an AI assistant.\n"
+            "Analyze the NEW USER MESSAGE against EXISTING SAVED MEMORIES and emit ONLY necessary CRUD operations.\n\n"
+            f"EXISTING SAVED MEMORIES:\n{existing_payload}\n\n"
+            f'NEW USER MESSAGE:\n"{cleaned_msg}"\n\n'
+            f"Allowed types: {allowed_types_str}\n\n"
+            "Strict Rules:\n"
+            "1. Only act on durable personal facts, goals, identity, preferences, projects, or explicit corrections stated inside NEW USER MESSAGE.\n"
+            "2. NEVER store one-off questions, weather/news/search queries, greetings, math, coding questions, document questions, or UI commands.\n"
+            "3. Choose the exact action:\n"
+            "   - ADD: brand-new durable fact not already covered by an existing memory.\n"
+            "   - UPDATE: user explicitly changed, moved, updated, or contradicted an existing memory (MUST set target_id to that existing memory's id).\n"
+            "   - DELETE: user explicitly asked to forget/remove a fact or negated it completely (MUST set target_id to that existing memory's id).\n"
+            "4. NEVER re-add a fact already saved in EXISTING SAVED MEMORIES.\n"
+            "5. Choose the most accurate `type` and `importance` (0.4-1.0):\n"
+            "   - identity_name / identity_other (name, city/country, job role): 0.85-0.95\n"
+            "   - preference / communication_preference (style, tone, format): 0.75-0.85\n"
+            "   - ongoing_project (active project, degree, long-term goal): 0.75-0.85\n"
+            "   - useful_context (minor background detail): 0.55-0.70\n"
+            "   - recurring_task: 0.55-0.65\n"
+            "   - temporary_information (short-term state expiring soon): 0.40-0.55\n"
+            "6. If nothing durable is new/changed/removed, return {\"operations\": []}.\n"
+            "Output ONLY valid JSON:\n"
+            '{"operations": [{"action": "ADD|UPDATE|DELETE", "target_id": null, "fact": "User ...", "type": "useful_context", "importance": 0.65}]}'
+        )
+        try:
+            raw = await asyncio.wait_for(
+                self.llm.chat(
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": 'Output ONLY valid JSON matching {"operations": [...]} (or {"operations": []} if no changes).',
+                        },
+                        {"role": "user", "content": prompt},
+                    ],
+                    model=fast_model,
+                    format="json",
+                    temperature=0.0,
+                    num_predict=300,
+                    num_ctx=4096,
+                ),
+                timeout=60.0,
+            )
+        except Exception as e:
+            logger.warning("memory_ops_extraction_failed", user_id=user_id, error=str(e) or type(e).__name__)
+            return []
+
+        raw_text = (raw or "").strip()
+        logger.info("memory_ops_extraction_completed", user_id=user_id, raw_len=len(raw_text))
+        if not raw_text:
+            return []
+
+        ops_raw: list = []
+        try:
+            cleaned_json = re.sub(r"^```(?:json)?\s*", "", raw_text)
+            cleaned_json = re.sub(r"\s*```$", "", cleaned_json)
+            data = json.loads(cleaned_json)
+            if isinstance(data, dict) and isinstance(data.get("operations"), list):
+                ops_raw = data["operations"]
+            elif isinstance(data, dict) and isinstance(data.get("facts"), list):
+                ops_raw = [{"action": "ADD", "fact": f, "type": "useful_context"} for f in data["facts"]]
+            elif isinstance(data, list):
+                ops_raw = data
+        except Exception:
+            logger.warning("memory_ops_extraction_unparseable_json", user_id=user_id, raw_len=len(raw_text))
+            return []
+
+        validated_ops: List[dict] = []
+        for entry in ops_raw:
+            if isinstance(entry, str):
+                entry = {"action": "ADD", "fact": entry, "type": "useful_context"}
+            if not isinstance(entry, dict):
+                continue
+
+            action = str(entry.get("action") or "ADD").strip().upper()
+            if action not in {"ADD", "UPDATE", "DELETE"}:
+                continue
+
+            target_id_raw = entry.get("target_id")
+            target_id = str(target_id_raw).strip() if target_id_raw is not None and str(target_id_raw).strip() else None
+
+            if action == "DELETE":
+                if target_id and target_id in existing_by_id:
+                    validated_ops.append({"action": "DELETE", "target_id": target_id, "memory": None})
+                continue
+
+            fact = self._sanitize_fact_text(entry.get("fact") or entry.get("content"))
+            if not fact:
+                continue
+
+            fact_norm = re.sub(r"\s+", " ", fact.lower().rstrip("."))
+            if action == "ADD" and fact_norm in existing_norm:
+                continue
+
+            mem_type = self._parse_memory_type(entry.get("type"))
+            raw_imp = entry.get("importance")
+            try:
+                imp = float(raw_imp) if raw_imp is not None else self._default_importance_for_type(mem_type)
+            except (TypeError, ValueError):
+                imp = self._default_importance_for_type(mem_type)
+            imp = max(0.1, min(1.0, imp))
+
+            expires_at = (
+                datetime.now(timezone.utc) + timedelta(days=7)
+                if mem_type == MemoryType.TEMPORARY
+                else None
+            )
+            fact_hash = hashlib.sha256(fact.lower().encode("utf-8")).hexdigest()[:10]
+            mem_obj = MemoryObject(
+                user_id=user_id,
+                type=mem_type,
+                importance=imp,
+                expires_at=expires_at,
+                key=f"organic_{fact_hash}",
+                value=fact,
+                confidence=0.88 if action == "UPDATE" else 0.85,
+                source=MemorySource.EXPLICIT,
+                status=MemoryStatus.UPDATED if action == "UPDATE" else MemoryStatus.ACTIVE,
+            )
+
+            if action == "UPDATE":
+                if target_id and target_id in existing_by_id:
+                    validated_ops.append({"action": "UPDATE", "target_id": target_id, "memory": mem_obj})
+                elif fact_norm not in existing_norm:
+                    # Graceful downgrade to ADD if LLM missed a valid target_id
+                    mem_obj.status = MemoryStatus.ACTIVE
+                    validated_ops.append({"action": "ADD", "target_id": None, "memory": mem_obj})
+            else:
+                validated_ops.append({"action": "ADD", "target_id": None, "memory": mem_obj})
+
+        return validated_ops[:5]
+
+    async def extract_organic_facts(
+        self, user_id: str, message: str, existing_facts: Optional[List[str]] = None
+    ) -> List[MemoryObject]:
+        """Backward-compatible wrapper returning MemoryObject items for ADD/UPDATE operations."""
+        pseudo_existing = [
+            MemoryObject(
+                user_id=user_id,
+                type=MemoryType.CONTEXT,
+                key=f"existing_{idx}",
+                value=fact,
+                confidence=0.8,
+                importance=0.65,
+                source=MemorySource.EXPLICIT,
+                status=MemoryStatus.ACTIVE,
+            )
+            for idx, fact in enumerate(existing_facts or [])
+            if fact and str(fact).strip()
+        ]
+        ops = await self.extract_memory_operations(user_id, message, existing_memories=pseudo_existing)
+        return [op["memory"] for op in ops if op.get("memory") is not None]

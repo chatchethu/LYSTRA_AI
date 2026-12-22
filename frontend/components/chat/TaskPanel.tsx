@@ -1,13 +1,24 @@
-import React from "react";
+import React, { useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { Play, Square, Loader2, Sparkles, X } from "lucide-react";
+import { Square, Loader2, Sparkles, X } from "lucide-react";
 import { useChatStore } from "@/store/chatStore";
 
 export function TaskPanel() {
-  const activeTask = useChatStore(state => state.activeTask);
-  const setActiveTask = useChatStore(state => state.setActiveTask);
+  const activeTask = useChatStore((state) => state.activeTask);
+  const setActiveTask = useChatStore((state) => state.setActiveTask);
+  const [isCancelling, setIsCancelling] = useState(false);
 
   if (!activeTask) return null;
+
+  const handleCancel = () => {
+    setIsCancelling(true);
+    try {
+      window.dispatchEvent(new Event("lystra-stop-stream"));
+    } finally {
+      setActiveTask(null);
+      setIsCancelling(false);
+    }
+  };
 
   return (
     <AnimatePresence>
@@ -21,10 +32,15 @@ export function TaskPanel() {
         <div className="mx-4 bg-surface/95 backdrop-blur-xl border border-primary/20 rounded-xl shadow-2xl overflow-hidden shadow-primary/5">
           <div className="bg-primary/10 px-4 py-2.5 flex items-center justify-between border-b border-primary/10">
             <div className="flex items-center gap-2">
-              <Sparkles className="w-4 h-4 text-primary" />
+              <Sparkles className="w-4 h-4 text-primary" aria-hidden="true" />
               <span className="font-semibold text-primary text-xs uppercase tracking-wider">Active Agent Task</span>
             </div>
-            <button onClick={() => setActiveTask(null)} className="text-text-muted hover:text-text-primary transition-colors">
+            <button
+              type="button"
+              onClick={() => setActiveTask(null)}
+              aria-label="Dismiss task panel"
+              className="text-text-muted hover:text-text-primary transition-colors"
+            >
               <X className="w-4 h-4" />
             </button>
           </div>
@@ -50,16 +66,21 @@ export function TaskPanel() {
 
             <div className="flex items-center justify-between bg-black/20 p-2.5 rounded-lg border border-white/5">
               <div className="flex items-center gap-2.5 min-w-0">
-                <Loader2 className="w-4 h-4 text-primary animate-spin shrink-0" />
+                <Loader2 className="w-4 h-4 text-primary animate-spin shrink-0" aria-hidden="true" />
                 <span className="text-xs text-text-primary truncate">{activeTask.currentAction || "Analyzing..."}</span>
               </div>
               
               <div className="flex items-center gap-1 shrink-0 ml-2">
-                <button className="p-1.5 bg-white/5 hover:bg-white/10 rounded-md text-text-primary transition-colors" title="Pause Task">
-                  <Play className="w-3.5 h-3.5" />
-                </button>
-                <button className="p-1.5 bg-error/10 hover:bg-error/20 rounded-md text-error transition-colors" title="Cancel Task">
-                  <Square className="w-3.5 h-3.5" fill="currentColor" />
+                <button
+                  type="button"
+                  onClick={handleCancel}
+                  disabled={isCancelling}
+                  aria-label="Cancel active task"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-error/10 hover:bg-error/20 rounded-md text-xs font-medium text-error transition-colors disabled:opacity-50"
+                  title="Cancel Task"
+                >
+                  <Square className="w-3 h-3" fill="currentColor" aria-hidden="true" />
+                  <span>Stop</span>
                 </button>
               </div>
             </div>

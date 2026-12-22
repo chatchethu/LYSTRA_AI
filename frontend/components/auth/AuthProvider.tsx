@@ -1,7 +1,9 @@
 ﻿"use client";
 
 import React, { createContext, useContext, useState, useEffect, useCallback } from "react";
-import { getApiUrl } from "@/lib/api/client";
+import { useRouter } from "next/navigation";
+import { getApiUrl, tryRefreshToken, isPublicAuthPath } from "@/lib/api/client";
+import { useChatStore } from "@/store/chatStore";
 
 const API_BASE = getApiUrl();
 
@@ -22,17 +24,31 @@ interface AuthContextType {
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
+  const router = useRouter();
   const [user, setUser] = useState<User | null>(null);
   const [isLoaded, setIsLoaded] = useState(false);
 
   // On mount: check if we already have a valid session cookie
   useEffect(() => {
+    let active = true;
     (async () => {
       try {
-        const res = await fetch(`${API_BASE}/api/v1/auth/me`, {
+        let res = await fetch(`${API_BASE}/api/v1/auth/me`, {
           credentials: "include",
         });
-        if (res.ok) {
+
+        // Attempt a silent cookie refresh once when the session check returns 401
+        // on non-public routes (avoid unnecessary refresh calls on login/register pages).
+        if (res.status === 401 && !isPublicAuthPath()) {
+          const refreshed = await tryRefreshToken();
+          if (refreshed && active) {
+            res = await fetch(`${API_BASE}/api/v1/auth/me`, {
+              credentials: "include",
+            });
+          }
+        }
+
+        if (active && res.ok) {
           const data = await res.json();
           setUser({
             id: data.id,
@@ -43,9 +59,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       } catch {
         // No session — that's fine, user is logged out
       } finally {
-        setIsLoaded(true);
+        if (active) setIsLoaded(true);
       }
     })();
+
+    return () => {
+      active = false;
+    };
   }, []);
 
   /** Called after a successful login response — user profile comes from the API response */
@@ -61,9 +81,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         credentials: "include",
       });
     } catch {}
+    useChatStore.getState().clearChat();
     setUser(null);
-    window.location.href = "/login";
-  }, []);
+    router.push("/login");
+  }, [router]);
 
   return (
     <AuthContext.Provider

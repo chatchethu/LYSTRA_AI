@@ -29,7 +29,7 @@ test.describe('LYSTRA E2E Journey (FE-94)', () => {
       route.fulfill({
         status: 200,
         headers: { 'Content-Type': 'text/event-stream' },
-        body: stream as any
+        body: stream as unknown as Buffer
       });
       stream.push('data: {"event":"run.started","payload":{}}\n\n');
       stream.push('data: {"event":"message.accepted","payload":{"message":"Hello LYSTRA"}}\n\n');

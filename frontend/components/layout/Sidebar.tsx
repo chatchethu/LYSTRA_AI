@@ -2,14 +2,14 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useEffect, useState, useRef } from "react";
+import { useEffect, useState, useRef, useCallback } from "react";
 import {
-  Brain,
   Plus,
   Search,
   Trash2,
   MessageSquare,
   Settings,
+  SlidersHorizontal,
   Activity,
   BrainCircuit,
   LogOut,
@@ -25,6 +25,7 @@ import { useDebounce } from "@/hooks/useDebounce";
 import { Skeleton } from "@/components/ui/Skeleton";
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/DropdownMenu";
 import { Dialog, DialogContent, DialogTrigger, DialogClose } from "@/components/ui/Dialog";
+import { CustomInstructionsModal } from "@/components/settings/CustomInstructionsModal";
 
 import { Conversation } from "@/types/chat";
 
@@ -43,67 +44,140 @@ export function Sidebar({ onCloseMobile }: SidebarProps) {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
   const [isLoadingConvs, setIsLoadingConvs] = useState(false);
+  const [showCustomInstructions, setShowCustomInstructions] = useState(false);
+  const [renamingConv, setRenamingConv] = useState<Conversation | null>(null);
+  const [renameTitle, setRenameTitle] = useState("");
   const debouncedSearchQuery = useDebounce(searchQuery, 300);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
-  // Phase 12: Search Keyboard Navigation
+  // Phase 12: Search & New Chat Keyboard Navigation
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === 'k') {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         searchInputRef.current?.focus();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n' && !e.shiftKey) {
+        e.preventDefault();
+        useChatStore.getState().clearChat();
+        router.push("/chat");
+        if (onCloseMobile) onCloseMobile();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, []);
+  }, [router, onCloseMobile]);
 
-  const fetchConversations = async () => {
+  const fetchConversations = useCallback(async () => {
     if (!isAuthenticated) return;
     setIsLoadingConvs(true);
     try {
       const { conversationsClient } = await import("@/lib/api/conversations");
       const data = await conversationsClient.list();
       setConversations(data);
-    } catch (e: any) {
-      if (e.status === 401) {
+    } catch (e: unknown) {
+      const errObj = e as { status?: number; message?: string } | null | undefined;
+      if (errObj?.status === 401) {
         logout();
       }
-      console.warn("Failed to fetch conversations:", e?.message);
+      console.warn("Failed to fetch conversations:", errObj?.message);
     } finally {
       setIsLoadingConvs(false);
     }
-  };
+  }, [isAuthenticated, logout]);
 
   useEffect(() => {
     if (!isAuthenticated) {
-      setConversations([]);
-      return;
+      let active = true;
+      Promise.resolve().then(() => {
+        if (active) setConversations([]);
+      });
+      return () => {
+        active = false;
+      };
     }
-    fetchConversations();
-  }, [isAuthenticated, currentConversationId]);
+    let active = true;
+    const load = async () => {
+      try {
+        const { conversationsClient } = await import("@/lib/api/conversations");
+        const data = await conversationsClient.list();
+        if (active) setConversations(data);
+      } catch (e: unknown) {
+        const errObj = e as { status?: number; message?: string } | null | undefined;
+        if (errObj?.status === 401) {
+          logout();
+        }
+        console.warn("Failed to fetch conversations:", errObj?.message);
+      } finally {
+        if (active) setIsLoadingConvs(false);
+      }
+    };
+    void load();
+    return () => {
+      active = false;
+    };
+  }, [isAuthenticated, currentConversationId, logout]);
 
   // Listen for explicit refresh requests (e.g. after a new message is sent)
   useEffect(() => {
-    const handler = () => fetchConversations();
+    const handler = () => {
+      void fetchConversations();
+    };
     window.addEventListener("lystra-refresh-conversations", handler);
     return () => window.removeEventListener("lystra-refresh-conversations", handler);
-  }, [isAuthenticated]);
+  }, [fetchConversations]);
 
   const handleNewChat = () => {
-    setConversationId(null);
+    useChatStore.getState().clearChat();
     if (pathname !== "/chat") router.push("/chat");
     if (onCloseMobile) onCloseMobile();
   };
 
-  const handleDelete = async (id: string, e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (!confirm("Delete this conversation?")) return;
+  const handleDelete = async (id: string, e?: React.MouseEvent) => {
+    e?.stopPropagation();
     try {
       const { conversationsClient } = await import("@/lib/api/conversations");
       await conversationsClient.delete(id);
-      if (currentConversationId === id) setConversationId(null);
-      else fetchConversations();
+      if (currentConversationId === id) {
+        useChatStore.getState().clearChat();
+        if (pathname !== "/chat") router.push("/chat");
+      }
+      fetchConversations();
+    } catch (error) {
+      console.warn(error instanceof Error ? error.message : error);
+    }
+  };
+
+  const handleArchive = async (id: string) => {
+    try {
+      const { conversationsClient } = await import("@/lib/api/conversations");
+      await conversationsClient.update(id, { is_archived: true });
+      if (currentConversationId === id) {
+        useChatStore.getState().clearChat();
+        if (pathname !== "/chat") router.push("/chat");
+      }
+      fetchConversations();
+    } catch (error) {
+      console.warn(error instanceof Error ? error.message : error);
+    }
+  };
+
+  const handleOpenRename = (conv: Conversation) => {
+    setRenamingConv(conv);
+    setRenameTitle(conv.title || "");
+  };
+
+  const handleSaveRename = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!renamingConv) return;
+    const trimmed = renameTitle.trim();
+    if (!trimmed) return;
+    try {
+      const { conversationsClient } = await import("@/lib/api/conversations");
+      await conversationsClient.update(renamingConv.id, { title: trimmed });
+      setConversations((prev) =>
+        prev.map((c) => (c.id === renamingConv.id ? { ...c, title: trimmed } : c))
+      );
+      setRenamingConv(null);
     } catch (error) {
       console.warn(error instanceof Error ? error.message : error);
     }
@@ -116,7 +190,7 @@ export function Sidebar({ onCloseMobile }: SidebarProps) {
   const userInitials = user?.username?.slice(0, 2).toUpperCase() || user?.email?.slice(0, 2).toUpperCase() || "N";
 
   return (
-    <aside className="w-[260px] h-screen bg-[#0f0f0f] flex flex-col border-r border-white/[0.06] shrink-0 relative z-20">
+    <aside className="w-[260px] h-dvh bg-[#0f0f0f] flex flex-col border-r border-white/[0.06] shrink-0 relative z-20">
       {/* Logo */}
       <div className="p-4 flex items-center gap-2.5 border-b border-white/[0.06]">
         <span className="text-base font-bold tracking-tight text-white leading-none">LYSTRA</span>
@@ -144,6 +218,7 @@ export function Sidebar({ onCloseMobile }: SidebarProps) {
               <input
                 ref={searchInputRef}
                 type="text"
+                aria-label="Search conversations"
                 placeholder="Search (Ctrl+K)..."
                 value={searchQuery}
                 onChange={e => setSearchQuery(e.target.value)}
@@ -198,36 +273,43 @@ export function Sidebar({ onCloseMobile }: SidebarProps) {
                           {convs.map(conv => (
                             <Dialog key={conv.id}>
                               <div
-                                onClick={() => {
-                                  setConversationId(conv.id);
-                                  if (pathname !== "/chat") router.push("/chat");
-                                  if (onCloseMobile) onCloseMobile();
-                                }}
                                 className={clsx(
-                                  "group flex items-center justify-between px-3 py-2 rounded-lg cursor-pointer transition-all text-sm relative",
+                                  "group flex items-center justify-between px-3 py-2 rounded-lg transition-all text-sm relative",
                                   currentConversationId === conv.id
                                     ? "bg-primary/10 text-white border border-primary/20"
                                     : "text-white/50 hover:bg-white/[0.05] hover:text-white/80"
                                 )}
                               >
-                                <div className="flex items-center gap-2 overflow-hidden min-w-0 flex-1">
-                                  <MessageSquare className="w-3.5 h-3.5 flex-shrink-0 opacity-50" />
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setConversationId(conv.id);
+                                    router.push(`/chat/${conv.id}`);
+                                    if (onCloseMobile) onCloseMobile();
+                                  }}
+                                  className="flex items-center gap-2 overflow-hidden min-w-0 flex-1 text-left focus:outline-none focus-visible:ring-1 focus-visible:ring-primary rounded"
+                                >
+                                  <MessageSquare className="w-3.5 h-3.5 flex-shrink-0 opacity-50" aria-hidden="true" />
                                   <span className="truncate text-xs">{conv.title || "New Conversation"}</span>
-                                </div>
+                                </button>
 
-                                <div onClick={(e) => e.stopPropagation()} className="opacity-0 group-hover:opacity-100 transition-opacity">
+                                <div onClick={(e) => e.stopPropagation()} className="opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
                                   <DropdownMenu>
                                     <DropdownMenuTrigger asChild>
-                                      <button className="p-1 hover:bg-white/10 rounded-md text-text-muted hover:text-[var(--text-primary)] transition-colors">
-                                        <MoreVertical className="w-3.5 h-3.5" />
+                                      <button
+                                        type="button"
+                                        aria-label={`Options for ${conv.title || "New Conversation"}`}
+                                        className="p-1 hover:bg-white/10 rounded-md text-text-muted hover:text-[var(--text-primary)] transition-colors"
+                                      >
+                                        <MoreVertical className="w-3.5 h-3.5" aria-hidden="true" />
                                       </button>
                                     </DropdownMenuTrigger>
                                     <DropdownMenuContent align="end" className="w-40">
-                                      <DropdownMenuItem>
+                                      <DropdownMenuItem onSelect={() => handleOpenRename(conv)}>
                                         <Pencil className="w-3.5 h-3.5 mr-2" />
                                         Rename
                                       </DropdownMenuItem>
-                                      <DropdownMenuItem>
+                                      <DropdownMenuItem onSelect={() => void handleArchive(conv.id)}>
                                         <Archive className="w-3.5 h-3.5 mr-2" />
                                         Archive
                                       </DropdownMenuItem>
@@ -249,7 +331,7 @@ export function Sidebar({ onCloseMobile }: SidebarProps) {
                                   </DialogClose>
                                   <DialogClose asChild>
                                     <button
-                                      onClick={(e) => handleDelete(conv.id, e as any)}
+                                      onClick={(e) => handleDelete(conv.id, e)}
                                       className="px-4 py-2 rounded-lg text-sm font-medium bg-error text-white hover:bg-error/90 transition-colors"
                                     >
                                       Delete
@@ -293,6 +375,14 @@ export function Sidebar({ onCloseMobile }: SidebarProps) {
           <Activity className="w-4 h-4" />
           Metrics
         </Link>
+        <button
+          type="button"
+          onClick={() => setShowCustomInstructions(true)}
+          className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium text-white/40 hover:text-white/70 hover:bg-white/[0.04] transition-all"
+        >
+          <SlidersHorizontal className="w-4 h-4" />
+          Custom Instructions
+        </button>
         <Link href="/settings" className={clsx(
           "flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-all",
           pathname.startsWith("/settings") ? "bg-primary/10 text-primary" : "text-white/40 hover:text-white/70 hover:bg-white/[0.04]"
@@ -301,6 +391,42 @@ export function Sidebar({ onCloseMobile }: SidebarProps) {
           Settings
         </Link>
       </div>
+      <CustomInstructionsModal
+        isOpen={showCustomInstructions}
+        onClose={() => setShowCustomInstructions(false)}
+      />
+      <Dialog open={renamingConv !== null} onOpenChange={(open) => { if (!open) setRenamingConv(null); }}>
+        <DialogContent title="Rename Conversation" description="Enter a new title for this conversation.">
+          <form onSubmit={handleSaveRename} className="space-y-4 mt-2">
+            <input
+              type="text"
+              value={renameTitle}
+              onChange={(e) => setRenameTitle(e.target.value)}
+              maxLength={120}
+              autoFocus
+              aria-label="Conversation title"
+              placeholder="Conversation title"
+              className="w-full bg-black/40 border border-white/10 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-primary/50"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setRenamingConv(null)}
+                className="px-4 py-2 rounded-lg text-sm font-medium hover:bg-[var(--bg-elevated)] transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={!renameTitle.trim()}
+                className="px-4 py-2 rounded-lg text-sm font-medium bg-primary text-white hover:bg-primary/90 transition-colors disabled:opacity-50"
+              >
+                Save
+              </button>
+            </div>
+          </form>
+        </DialogContent>
+      </Dialog>
 
       {/* User Profile Footer */}
       <div className="border-t border-white/[0.06] p-3">
@@ -311,14 +437,16 @@ export function Sidebar({ onCloseMobile }: SidebarProps) {
             </div>
             <div className="flex flex-col min-w-0 flex-1">
               <span className="text-xs font-semibold text-white/80 truncate">{user.username || user.email}</span>
-              <span className="text-[10px] text-white/30">Pro Account</span>
+              <span className="text-[10px] text-white/30 truncate">{user.email || "Account"}</span>
             </div>
             <button
+              type="button"
               onClick={logout}
+              aria-label="Log out"
               title="Logout"
-              className="opacity-0 group-hover:opacity-100 p-1 text-white/30 hover:text-red-400 transition-all"
+              className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 text-white/30 hover:text-red-400 transition-all"
             >
-              <LogOut className="w-3.5 h-3.5" />
+              <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
             </button>
           </div>
         ) : (

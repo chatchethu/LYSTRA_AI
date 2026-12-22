@@ -1,10 +1,11 @@
 import type { Metadata } from "next";
-import { Inter } from "next/font/google";
+import { Inter, Roboto_Mono } from "next/font/google";
 import "./globals.css";
 import { AuthProvider } from "@/components/auth/AuthProvider";
 import { ToastProvider } from "@/components/ui/ToastContext";
 
 const inter = Inter({ subsets: ["latin"], variable: "--font-inter" });
+const robotoMono = Roboto_Mono({ subsets: ["latin"], variable: "--font-roboto-mono" });
 
 export const metadata: Metadata = {
   title: "LYSTRA AI | Your Intelligent Assistant",
@@ -18,7 +19,7 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en" className="dark" suppressHydrationWarning>
-      <body className={`${inter.variable} font-sans antialiased bg-background text-text-primary min-h-screen`} suppressHydrationWarning>
+      <body className={`${inter.variable} ${robotoMono.variable} font-sans antialiased bg-background text-text-primary min-h-screen`} suppressHydrationWarning>
         <ToastProvider>
           <AuthProvider>
             {children}

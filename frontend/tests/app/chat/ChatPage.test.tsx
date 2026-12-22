@@ -1,5 +1,5 @@
 import React from 'react';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, waitFor } from '@testing-library/react';
 import { ChatPage } from '../../../components/chat/ChatPage';
 import { useAuth } from '@/components/auth/AuthProvider';
 import { conversationsClient } from '@/lib/api/conversations';

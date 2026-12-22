@@ -1,6 +1,6 @@
 ﻿"use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Activity, BarChart2, MessageSquare, RefreshCcw, ShieldAlert, GitMerge, Settings2, Hash } from "lucide-react";
 import clsx from "clsx";
 import { getFriendlyErrorMessage } from "@/lib/api/errors";
@@ -22,27 +22,69 @@ export default function MetricsPage() {
   const [data, setData] = useState<MetricsData | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const inFlightRef = useRef(false);
+  const mountedRef = useRef(true);
 
-  const fetchMetrics = async () => {
+  const fetchMetrics = useCallback(async () => {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
     setIsLoading(true);
     setError(null);
     try {
       const { fetchApi } = await import("@/lib/api/client");
       const json = await fetchApi<MetricsData>("/api/v1/metrics");
-      setData(json);
-    } catch (err: any) {
-      setError(getFriendlyErrorMessage(err));
+      if (mountedRef.current) {
+        setData(json);
+      }
+    } catch (err: unknown) {
+      if (mountedRef.current) {
+        const apiErr = err as { code?: string; message?: string } | null | undefined;
+        const code = apiErr?.code || "SERVER_ERROR";
+        setError(getFriendlyErrorMessage(code, apiErr?.message));
+      }
     } finally {
-      setIsLoading(false);
+      inFlightRef.current = false;
+      if (mountedRef.current) {
+        setIsLoading(false);
+      }
     }
-  };
+  }, []);
 
   useEffect(() => {
-    fetchMetrics();
-    // Refresh every 30 seconds
-    const interval = setInterval(fetchMetrics, 30000);
-    return () => clearInterval(interval);
-  }, []);
+    mountedRef.current = true;
+    const loadInitial = async () => {
+      if (inFlightRef.current) return;
+      inFlightRef.current = true;
+      try {
+        const { fetchApi } = await import("@/lib/api/client");
+        const json = await fetchApi<MetricsData>("/api/v1/metrics");
+        if (mountedRef.current) {
+          setData(json);
+          setError(null);
+        }
+      } catch (err: unknown) {
+        if (mountedRef.current) {
+          const apiErr = err as { code?: string; message?: string } | null | undefined;
+          const code = apiErr?.code || "SERVER_ERROR";
+          setError(getFriendlyErrorMessage(code, apiErr?.message));
+        }
+      } finally {
+        inFlightRef.current = false;
+        if (mountedRef.current) {
+          setIsLoading(false);
+        }
+      }
+    };
+    void loadInitial();
+    // Refresh every 30 seconds (skips overlapping fetches)
+    const interval = setInterval(() => {
+      void fetchMetrics();
+    }, 30000);
+    return () => {
+      mountedRef.current = false;
+      clearInterval(interval);
+    };
+  }, [fetchMetrics]);
 
   if (isLoading && !data) {
     return (

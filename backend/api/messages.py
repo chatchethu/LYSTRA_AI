@@ -30,6 +30,21 @@ from backend.events.outbox import write_outbox_event
 
 logger = structlog.get_logger(__name__)
 
+_redis_pool: aioredis.ConnectionPool | None = None
+
+
+def _get_redis_client() -> aioredis.Redis:
+    global _redis_pool
+    if _redis_pool is None:
+        settings = get_settings()
+        _redis_pool = aioredis.ConnectionPool.from_url(
+            settings.REDIS_URL,
+            decode_responses=True,
+            socket_connect_timeout=2.0,
+        )
+    return aioredis.Redis(connection_pool=_redis_pool)
+
+
 router = APIRouter(
     tags=["chat"],
     dependencies=[Depends(MultiRateLimit(user_rate_limit, model_usage_limit))]
@@ -67,6 +82,15 @@ async def chat_stream(
     current_user: User = Depends(get_current_user)
 ):
     try:
+        from backend.security.moderation import ContentModerator
+        if (chat_request.message or "").strip():
+            mod_result = await ContentModerator.check_input(chat_request.message)
+            if not mod_result.allowed:
+                raise HTTPException(
+                    status_code=400,
+                    detail=mod_result.reason or "Request blocked by content moderation policy.",
+                )
+
         from backend.api.idempotency import check_idempotency, save_idempotency_result
         idem_result = await check_idempotency(request, db, current_user)
         if idem_result is not None:
@@ -77,19 +101,28 @@ async def chat_stream(
         request_id = request.headers.get("X-Chat-Request-ID") or str(uuid.uuid4())
         
         if conv.title == "New Chat" or not conv.title:
-            truncated = chat_request.message[:30] + ("..." if len(chat_request.message) > 30 else "")
+            if (chat_request.message or "").strip():
+                raw_title = chat_request.message.strip()
+            elif chat_request.attachments:
+                raw_title = chat_request.attachments[0].filename
+            else:
+                raw_title = "Document Analysis"
+            truncated = raw_title[:30] + ("..." if len(raw_title) > 30 else "")
             await crud_conversation.update_title(db, id=cid, title=truncated)
         
         last_event_id = request.headers.get("Last-Event-ID")
         
         if not last_event_id:
             # New run
+            user_metadata = {}
+            if chat_request.attachments:
+                user_metadata["attachments"] = [a.model_dump() for a in chat_request.attachments]
             user_msg = MessageCreate(
                 role="user",
-                content=chat_request.message,
+                content=chat_request.message or "",
                 conversation_id=cid,
                 user_id=current_user.id,
-                metadata_={}
+                metadata_=user_metadata
             )
             await crud_message.create(db, obj_in=user_msg)
             
@@ -114,7 +147,7 @@ async def chat_stream(
 
             # Queue the actual AI work in Celery.
             from backend.workers.tasks import process_chat_task
-            chat_req_dict = chat_request.model_dump()
+            chat_req_dict = chat_request.model_dump(mode="json")
             # Must pass original idempotency key to task if it needs it, but we can save result here
             idempotency_key = request.headers.get("Idempotency-Key")
             chat_req_dict["idempotency_key"] = idempotency_key
@@ -134,11 +167,15 @@ async def chat_stream(
                 if idempotency_key:
                     # Record that we successfully enqueued this task, so retries don't duplicate work
                     # Streaming Response itself isn't cacheable by JSON idempotency logic, so we save now.
-                    await save_idempotency_result(request, db, current_user, key=idempotency_key, result={"status": "enqueued", "request_id": request_id, "conversation_id": str(cid)})
+                    await save_idempotency_result(
+                        key=idempotency_key,
+                        user_id=current_user.id,
+                        result={"status": "enqueued", "request_id": request_id, "conversation_id": str(cid)},
+                        db=db,
+                    )
             except Exception as exc:
                 import json
-                settings = get_settings()
-                error_redis = aioredis.from_url(settings.REDIS_URL, decode_responses=True)
+                error_redis = _get_redis_client()
                 try:
                     await error_redis.xadd(
                         name=f"stream:conversation:{cid}",
@@ -153,14 +190,30 @@ async def chat_stream(
                 logger.exception("chat_worker_unavailable", request_id=request_id)
                 raise HTTPException(status_code=503, detail="Chat worker unavailable") from exc
 
-        settings = get_settings()
-        r = aioredis.from_url(settings.REDIS_URL, decode_responses=True)
+        r = _get_redis_client()
         stream_key = f"stream:conversation:{cid}"
 
+        async def _sse_with_cleanup():
+            try:
+                async for chunk in stream_events(
+                    r,
+                    stream_key,
+                    last_event_id,
+                    request_id=request_id,
+                ):
+                    yield chunk
+            finally:
+                await r.aclose()
+
         return StreamingResponse(
-            stream_events(r, stream_key, last_event_id, request_id=request_id),
-            media_type="text/event-stream",
-            headers={"X-Chat-Request-ID": request_id},
+            _sse_with_cleanup(),
+            media_type="text/event-stream; charset=utf-8",
+            headers={
+                "X-Chat-Request-ID": request_id,
+                "Cache-Control": "no-cache, no-transform",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
         )
     except HTTPException:
         raise
@@ -184,13 +237,11 @@ async def cancel_chat_request(
     that the Celery worker checks periodically.
     """
     try:
-        import redis.asyncio as aioredis
-        r = aioredis.from_url(get_settings().REDIS_URL, decode_responses=True)
+        r = _get_redis_client()
         try:
             # Fix P2: Ownership check on /chat/cancel request_id using user_id namespace
             await r.set(f"cancel:request:{current_user.id}:{cancel_req.request_id}", "1", ex=3600)
         finally:
-            # Fix P3: Redis client leak on error path
             await r.aclose()
         return {"status": "success", "message": "Cancellation requested."}
     except Exception as e:

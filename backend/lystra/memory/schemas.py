@@ -21,6 +21,8 @@ class MemoryType(str, Enum):
 class MemorySource(str, Enum):
     EXPLICIT = "user_explicit"
     INFERRED = "inferred"
+    MANUAL = "manual"
+    AUTO = "auto"
 
 class MemoryStatus(str, Enum):
     # Phase 8: Detailed Memory Lifecycle

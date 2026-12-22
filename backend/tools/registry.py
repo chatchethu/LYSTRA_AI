@@ -1,4 +1,5 @@
 from enum import Enum
+import threading
 from typing import Any, Dict, Optional, List
 from pydantic import BaseModel
 from abc import ABC, abstractmethod
@@ -66,50 +67,50 @@ class ToolRegistry:
     def __init__(self):
         self._tools: Dict[str, BaseTool] = {}
         self._loaded = False
+        self._lock = threading.RLock()
         
     def _auto_register(self):
-        # Note: Safe under asyncio without lock, but fragile if threaded
         if self._loaded:
             return
-        self._loaded = True
-        
-        import importlib
-        import inspect
-        
-        try:
-            from backend.tools.manifest import TOOL_MODULES
-        except ImportError:
-            logger.error("tool_manifest_missing", error="backend/tools/manifest.py is required for secure deterministic tool loading")
-            TOOL_MODULES = []
-        
-        for module_name in TOOL_MODULES:
+        with self._lock:
+            if self._loaded:
+                return
+            self._loaded = True
+            
+            import importlib
+            import inspect
+            
             try:
-                module = importlib.import_module(module_name)
-                for name, obj in inspect.getmembers(module, inspect.isclass):
-                    if issubclass(obj, BaseTool) and obj is not BaseTool:
-                        if obj.__module__ == module_name:
-                            # Fix #1: Tools instantiated only once
-                            instance = obj()
-                            tool_name = instance.name
-                            
-                            # Fix #3: Prevent silent name collisions
-                            if tool_name in self._tools:
-                                existing_cls = type(self._tools[tool_name]).__name__
-                                new_cls = type(instance).__name__
-                                logger.error("duplicate_tool_name", name=tool_name, existing=existing_cls, new=new_cls)
-                                continue
+                from backend.tools.manifest import TOOL_MODULES
+            except ImportError:
+                logger.error("tool_manifest_missing", error="backend/tools/manifest.py is required for secure deterministic tool loading")
+                TOOL_MODULES = []
+            
+            for module_name in TOOL_MODULES:
+                try:
+                    module = importlib.import_module(module_name)
+                    for name, obj in inspect.getmembers(module, inspect.isclass):
+                        if issubclass(obj, BaseTool) and obj is not BaseTool:
+                            if obj.__module__ == module_name:
+                                instance = obj()
+                                tool_name = instance.name
                                 
-                            self._tools[tool_name] = instance
-                            logger.debug(f"Auto-registered tool: {tool_name}")
-            except Exception as e:
-                # Fix #2: Silent tool registration failures
-                logger.error("tool_registration_failed", module=module_name, error=str(e), exc_info=True)
+                                if tool_name in self._tools:
+                                    existing_cls = type(self._tools[tool_name]).__name__
+                                    new_cls = type(instance).__name__
+                                    logger.error("duplicate_tool_name", name=tool_name, existing=existing_cls, new=new_cls)
+                                    continue
+                                    
+                                self._tools[tool_name] = instance
+                                logger.debug(f"Auto-registered tool: {tool_name}")
+                except Exception as e:
+                    logger.error("tool_registration_failed", module=module_name, error=str(e), exc_info=True)
 
     def register(self, tool: BaseTool):
-        # Fix #3: Check manual registration collisions
-        if tool.name in self._tools:
-             logger.warning("duplicate_tool_name_overwrite", name=tool.name)
-        self._tools[tool.name] = tool
+        with self._lock:
+            if tool.name in self._tools:
+                logger.warning("duplicate_tool_name_overwrite", name=tool.name)
+            self._tools[tool.name] = tool
         
     def get_tool(self, name: str) -> Optional[BaseTool]:
         self._auto_register()

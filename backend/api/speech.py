@@ -1,10 +1,13 @@
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from pydantic import BaseModel
+import structlog
 
-from backend.auth.dependencies import get_optional_current_user
+from backend.auth.dependencies import get_current_user
 from backend.db.models.user import User
 from backend.multimodal.stt import SpeechToText
 from backend.api.rate_limit import MultiRateLimit, user_rate_limit, file_upload_limit
+
+logger = structlog.get_logger(__name__)
 
 router = APIRouter(
     prefix="/api/v1/speech",
@@ -29,7 +32,7 @@ class TranscriptionResponse(BaseModel):
 @router.post("/transcribe", response_model=TranscriptionResponse)
 async def transcribe_audio(
     file: UploadFile = File(...),
-    _current_user: User = Depends(get_optional_current_user),
+    _current_user: User = Depends(get_current_user),
 ):
     if file.content_type and file.content_type not in ALLOWED_AUDIO_TYPES:
         raise HTTPException(status_code=415, detail="Unsupported audio format.")
@@ -43,8 +46,10 @@ async def transcribe_audio(
     try:
         result = await stt.transcribe_bytes(audio_data, extension)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        logger.warning("speech_transcribe_invalid_input", error=str(exc))
+        raise HTTPException(status_code=400, detail="Invalid audio input.") from exc
     except RuntimeError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        logger.error("speech_transcribe_upstream_failed", error=str(exc))
+        raise HTTPException(status_code=502, detail="Speech transcription service unavailable.") from exc
 
     return TranscriptionResponse(text=result.text, language=result.language, confidence=result.confidence)

@@ -1,5 +1,5 @@
 import React from 'react';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import BrainPage from '../../../app/(dashboard)/brain/page';
 import { useAuth } from '../../../components/auth/AuthProvider';
 import { memoryClient } from '../../../lib/api/memory';
@@ -12,6 +12,9 @@ jest.mock('../../../components/auth/AuthProvider', () => ({
 jest.mock('../../../lib/api/memory', () => ({
   memoryClient: {
     list: jest.fn(),
+    create: jest.fn(),
+    update: jest.fn(),
+    search: jest.fn(),
     delete: jest.fn(),
   },
 }));
@@ -22,7 +25,7 @@ jest.mock('../../../components/ui/ToastContext', () => ({
 
 describe('BrainPage', () => {
   beforeEach(() => {
-    (useAuth as jest.Mock).mockReturnValue({ isAuthenticated: true, token: 'test-token' });
+    (useAuth as jest.Mock).mockReturnValue({ isAuthenticated: true, isAuthLoaded: true, token: 'test-token' });
     (useToast as jest.Mock).mockReturnValue({ showToast: jest.fn(), showErrorToast: jest.fn() });
   });
 

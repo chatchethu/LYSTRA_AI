@@ -1,16 +1,13 @@
-from pydantic import BaseModel
-from typing import Dict, Any, Optional
+from typing import Dict, Any
 import structlog
-from backend.agent.runtime import AgentRuntime
 
 logger = structlog.get_logger(__name__)
 
 class SupervisorAgent:
     """
-    Phase 96: Multi-Agent System (Supervisor Pattern)
-    Delegates complex reasoning to specialists, all sharing the same canonical AgentRuntime core.
+    Multi-agent supervisor router decoupled from the missing legacy backend.agent.runtime import.
     """
-    def __init__(self, core_runtime: AgentRuntime):
+    def __init__(self, core_runtime: Any):
         self.runtime = core_runtime
         
     async def route_request(self, message: str, understanding=None) -> str:

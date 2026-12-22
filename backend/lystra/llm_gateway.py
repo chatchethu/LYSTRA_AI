@@ -57,6 +57,10 @@ class CircuitBreaker:
         self.state = "CLOSED"
         self._half_open_trial_in_flight = False
 
+    def release_trial(self) -> None:
+        """Release the HALF_OPEN trial slot if a call was cancelled or exited early."""
+        self._half_open_trial_in_flight = False
+
     def can_execute(self) -> bool:
         if self.state == "CLOSED":
             return True
@@ -96,7 +100,7 @@ class LLMGateway:
         self._semaphore = asyncio.Semaphore(max_concurrency)
         self._circuit_breakers: dict[str, CircuitBreaker] = {}
         self.token_accountant = TokenAccountant()
-        self.max_retries = 2
+        self.max_retries = 1
         
         settings = get_settings()
         self.timeout_seconds = getattr(settings, "LLM_CALL_TIMEOUT_SECONDS", 60.0)
@@ -124,6 +128,8 @@ class LLMGateway:
         latency_ms: float,
         usage: dict,
         error: str | None,
+        user_id: str | None = None,
+        request_id: str | None = None,
     ) -> None:
         log_fn = self.logger.info if level == "info" else self.logger.error
         log_fn(
@@ -132,25 +138,32 @@ class LLMGateway:
             primary_model=primary_model,
             model=model,
             is_fallback=is_fallback,
-            latency_ms=latency_ms,
+            latency_ms=round(latency_ms, 2),
             usage=usage,
             error=error,
+            user_id=user_id,
+            request_id=request_id,
         )
 
     def _get_models_to_try(self, model: str | None = None) -> list[tuple[str, bool]]:
         settings = get_settings()
-        primary_model = model or getattr(settings, "OLLAMA_CHAT_MODEL", "llama3.2:latest")
-        fallback_model = self._router.get_fallback_model(primary_model) if self._router else None
-        
+        primary_model = model or getattr(settings, "OLLAMA_CHAT_MODEL", "qwen3:4b")
+        fallback_model = (
+            self._router.get_fallback_model(primary_model)
+            if self._router and hasattr(self._router, "get_fallback_model")
+            else getattr(settings, "FALLBACK_CHAT_MODEL", None)
+        )
+
         models = [(primary_model, False)]
         if fallback_model and fallback_model != primary_model:
             models.append((fallback_model, True))
-            
+
         return models
 
     async def _execute_with_resilience(self, operation: str, model: str | None, kwargs: dict, func) -> Any:
         request_id = kwargs.pop("request_id", None)
         task_id = kwargs.pop("task_id", None)
+        user_id = kwargs.pop("user_id", None)
         
         models_to_try = self._get_models_to_try(model)
         primary_model = models_to_try[0][0]
@@ -175,6 +188,8 @@ class LLMGateway:
                     break
 
                 attempt_start = time.monotonic()
+                trial_resolved = False
+                llm_usage_var.set(None)
                 try:
                     async with self._semaphore:
                         provider_kwargs = {
@@ -189,8 +204,9 @@ class LLMGateway:
                             timeout=effective_timeout,
                         )
 
-                    latency = time.monotonic() - attempt_start
+                    latency = (time.monotonic() - attempt_start) * 1000.0
                     cb.record_success()
+                    trial_resolved = True
 
                     usage = llm_usage_var.get() or {}
                     self._log_telemetry(
@@ -202,23 +218,33 @@ class LLMGateway:
                         latency_ms=latency,
                         usage=usage,
                         error=None,
+                        user_id=user_id,
+                        request_id=request_id,
                     )
                     return result
+
+                except asyncio.CancelledError:
+                    raise
 
                 except asyncio.TimeoutError as e:
                     last_error = e
                     cb.record_failure()
+                    trial_resolved = True
                     self.logger.warning("llm_request_timeout", attempt=attempt, model=current_model)
 
                 except Exception as e:
                     last_error = e
                     cb.record_failure()
+                    trial_resolved = True
                     self.logger.warning(
                         "llm_request_error",
                         error=str(e),
                         attempt=attempt,
                         model=current_model,
                     )
+                finally:
+                    if not trial_resolved:
+                        cb.release_trial()
 
                 if attempt < self.max_retries:
                     remaining = deadline - time.monotonic()
@@ -226,7 +252,9 @@ class LLMGateway:
                     if backoff > 0:
                         await asyncio.sleep(backoff)
 
-        total_latency = time.monotonic() - total_start_time
+        total_latency = (time.monotonic() - total_start_time) * 1000.0
+        if last_error is None:
+            last_error = RuntimeError(f"LLM operation '{operation}' failed with no captured exception")
         self._log_telemetry(
             level="error",
             operation=operation,
@@ -236,6 +264,8 @@ class LLMGateway:
             latency_ms=total_latency,
             usage={},
             error=str(last_error),
+            user_id=user_id,
+            request_id=request_id,
         )
         raise last_error
 
@@ -249,6 +279,7 @@ class LLMGateway:
     ) -> AsyncGenerator[str, None]:
         request_id = kwargs.pop("request_id", None)
         task_id = kwargs.pop("task_id", None)
+        user_id = kwargs.pop("user_id", None)
 
         models_to_try = self._get_models_to_try(model)
         primary_model = models_to_try[0][0]
@@ -275,6 +306,8 @@ class LLMGateway:
             }
 
             attempt_start = time.monotonic()
+            trial_resolved = False
+            llm_usage_var.set(None)
             try:
                 async with self._semaphore:
                     # Implement chunk timeout to avoid hanging streams
@@ -293,8 +326,9 @@ class LLMGateway:
                         chunks_yielded += 1
                         yield chunk
 
-                latency = time.monotonic() - attempt_start
+                latency = (time.monotonic() - attempt_start) * 1000.0
                 cb.record_success()
+                trial_resolved = True
                 usage = llm_usage_var.get() or {}
                 self._log_telemetry(
                     level="info",
@@ -305,12 +339,17 @@ class LLMGateway:
                     latency_ms=latency,
                     usage=usage,
                     error=None,
+                    user_id=user_id,
+                    request_id=request_id,
                 )
                 return
 
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
                 last_error = e
                 cb.record_failure()
+                trial_resolved = True
                 self.logger.warning(
                     "llm_stream_error",
                     error=str(e),
@@ -325,8 +364,13 @@ class LLMGateway:
                     
                 if is_fallback or not fallback_model:
                     break
+            finally:
+                if not trial_resolved:
+                    cb.release_trial()
 
-        total_latency = time.monotonic() - total_start_time
+        total_latency = (time.monotonic() - total_start_time) * 1000.0
+        if last_error is None:
+            last_error = RuntimeError("LLM stream failed with no captured exception")
         self._log_telemetry(
             level="error",
             operation="stream",
@@ -336,6 +380,8 @@ class LLMGateway:
             latency_ms=total_latency,
             usage={},
             error=str(last_error),
+            user_id=user_id,
+            request_id=request_id,
         )
         raise last_error
 

@@ -81,7 +81,7 @@ export function parseMarkdownToBlocks(markdown: string): ResponseBlock[] {
     if (headingMatch && headingMatch[0] === blockContent) {
       blocks.push({
         type: "heading",
-        level: headingMatch[1].length as any,
+        level: headingMatch[1].length as HeadingBlock["level"],
         content: headingMatch[2].trim()
       } as HeadingBlock);
       continue;

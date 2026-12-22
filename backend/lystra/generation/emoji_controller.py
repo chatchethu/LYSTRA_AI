@@ -57,3 +57,33 @@ class EmojiValidator:
             return self._cap_emoji_density(generated_text, max_density)
             
         return generated_text
+
+
+class StreamingEmojiLimiter:
+    """Stateful, zero-latency emoji cap applied per streamed chunk.
+
+    Guarantees production emoji ceilings even when streaming raw LLM tokens:
+    - `max_emojis = 0` strips all Unicode emojis and ASCII emoticons cleanly
+      (used for plain greetings, high-sensitivity/medical/grief, frustrated users).
+    - `max_emojis > 0` allows up to `max_emojis` contextual Unicode emojis and
+      drops excess emojis silently.
+    """
+
+    def __init__(self, max_emojis: int):
+        self.max_emojis = max(0, int(max_emojis))
+        self.emitted = 0
+
+    def filter_chunk(self, chunk: str) -> str:
+        if not chunk:
+            return chunk
+        if self.max_emojis == 0:
+            cleaned = emoji.replace_emoji(chunk, replace="")
+            return EMOTICON_PATTERN.sub("", cleaned)
+
+        def _allow(matched_emoji: str, _data: dict) -> str:
+            if self.emitted >= self.max_emojis:
+                return ""
+            self.emitted += 1
+            return matched_emoji
+
+        return emoji.replace_emoji(chunk, replace=_allow)

@@ -8,9 +8,18 @@ export interface SSEEvent {
 
 export class SSEParser {
   private buffer: string = '';
+  private pendingCR: boolean = false;
 
   public parse(chunk: string): SSEEvent[] {
-    this.buffer += chunk.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    if (!chunk) return [];
+
+    let input = this.pendingCR ? '\r' + chunk : chunk;
+    this.pendingCR = input.endsWith('\r');
+    if (this.pendingCR) {
+      input = input.slice(0, -1);
+    }
+
+    this.buffer += input.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
     const events: SSEEvent[] = [];
 
     let doubleNewlineIdx: number;
@@ -25,6 +34,18 @@ export class SSEParser {
     }
 
     return events;
+  }
+
+  public flush(): SSEEvent[] {
+    if (this.pendingCR) {
+      this.buffer += '\n';
+      this.pendingCR = false;
+    }
+    const remaining = this.buffer.trim();
+    this.buffer = '';
+    if (!remaining) return [];
+    const parsed = this.parseEvent(remaining);
+    return parsed ? [parsed] : [];
   }
 
   private parseEvent(rawEvent: string): SSEEvent | null {

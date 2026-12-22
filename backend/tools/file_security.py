@@ -30,18 +30,28 @@ class FileStorageManager:
             raise FileSecurityViolation("Invalid filename requested.")
             
         # The true isolated directory
-        user_storage = (self.base_dir / str(user_id)).resolve()
-        
+        safe_user = str(user_id).strip()
+        if not safe_user or "/" in safe_user or "\\" in safe_user or ".." in safe_user:
+            raise FileSecurityViolation("Invalid user identifier.")
+
+        user_storage = (self.base_dir / safe_user).resolve()
+        if not user_storage.is_relative_to(self.base_dir) or user_storage == self.base_dir:
+            raise FileSecurityViolation("Path traversal attack detected.")
+
         # Ensure user directory exists
         user_storage.mkdir(parents=True, exist_ok=True)
-        
-        # Target path
-        safe_path = (user_storage / filename).resolve()
-        
-        # Strict prefix check to prevent any escape
-        if not str(safe_path).startswith(str(user_storage)):
+
+        # Reject symlinks BEFORE calling resolve() so symlinks pointing outside cannot slip through.
+        candidate_path = user_storage / filename
+        if candidate_path.is_symlink():
+            raise FileSecurityViolation("Symlinks are explicitly forbidden.")
+
+        safe_path = candidate_path.resolve()
+
+        # Strict path-component containment check (safe against sibling prefix collisions like alice vs alice2).
+        if not safe_path.is_relative_to(user_storage) or safe_path == user_storage:
             raise FileSecurityViolation("Path traversal attack detected.")
-            
+
         return safe_path
 
     def write_file(self, user_id: UUID, filename: str, content: str) -> str:

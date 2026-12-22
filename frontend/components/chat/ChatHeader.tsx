@@ -1,11 +1,13 @@
-import React from "react";
-import { Brain, Sparkles } from "lucide-react";
+import React, { useState } from "react";
+import { Sparkles, SlidersHorizontal } from "lucide-react";
 import { useChatStore } from "@/store/chatStore";
+import { CustomInstructionsModal } from "@/components/settings/CustomInstructionsModal";
 
 export function ChatHeader() {
   const isGenerating = useChatStore(state => state.isGenerating);
   const streamingStatus = useChatStore(state => state.streamingStatus);
   const activeTask = useChatStore(state => state.activeTask);
+  const [showCustomInstructions, setShowCustomInstructions] = useState(false);
 
   let statusText = "Ready";
   if (streamingStatus === "reconnecting") statusText = "Reconnecting...";
@@ -31,9 +33,22 @@ export function ChatHeader() {
         </div>
       </div>
 
-      <div className="flex items-center gap-2">
-        <span className="text-[10px] text-text-muted uppercase tracking-wider hidden sm:block">Powered by LYSTRA</span>
+      <div className="flex items-center gap-2.5">
+        <button
+          type="button"
+          onClick={() => setShowCustomInstructions(true)}
+          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/10 text-xs font-medium text-text-secondary hover:text-white transition-colors"
+          title="Custom Instructions"
+        >
+          <SlidersHorizontal className="w-3.5 h-3.5 text-primary" />
+          <span className="hidden sm:inline">Custom Instructions</span>
+        </button>
+        <span className="text-[10px] text-text-muted uppercase tracking-wider hidden md:block">Powered by LYSTRA</span>
       </div>
+      <CustomInstructionsModal
+        isOpen={showCustomInstructions}
+        onClose={() => setShowCustomInstructions(false)}
+      />
     </div>
   );
 }

@@ -15,10 +15,13 @@ class LystraPromptBuilder:
         system = f"{self.identity}\n{self.safety_rules}\n\n"
         
         # BEHAVIORAL PRINCIPLES
+        tone_val = strategy.tone.value if hasattr(strategy.tone, "value") else strategy.tone
         system += "BEHAVIORAL PRINCIPLES:\n"
         system += "- Maintain a natural conversational flow. Avoid robotic openings like 'Sure!'.\n"
-        system += f"- Maintain a {strategy.tone} tone.\n"
-        if strategy.emoji_policy == "none":
+        system += f"- Maintain a {tone_val} tone.\n"
+        emoji_strategy = getattr(strategy, "emoji_strategy", None)
+        emoji_policy = getattr(strategy, "emoji_policy", None)
+        if (emoji_strategy is not None and not getattr(emoji_strategy, "use", False)) or emoji_policy == "none":
             system += "- Do NOT use emojis.\n"
         
         # CONTEXT
@@ -31,7 +34,8 @@ class LystraPromptBuilder:
             system += f"- Retrieved Information:\n{retrieved_context}\n"
             
         # FORMAT
+        depth_val = strategy.depth.value if hasattr(strategy.depth, "value") else strategy.depth
         system += f"\nOUTPUT FORMAT:\n"
-        system += f"Ensure response depth is {strategy.depth}. Use the following structures: {', '.join(strategy.structure)}."
+        system += f"Ensure response depth is {depth_val}. Use the following structures: {', '.join(strategy.structure)}."
         
         return system

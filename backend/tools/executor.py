@@ -84,16 +84,51 @@ class ToolExecutor:
             if not req or req.status != "approved" or req.user_id != user_id or req.tool_name != tool_name:
                 return ToolResult(success=False, data=None, error="Approval request not found, denied, or mismatch.")
                 
-            # Fix #6: Enforce Approval Expiry (e.g. 1 hour TTL)
+            # Fix #6: Enforce Approval Expiry (e.g. 1 hour TTL) with tz-aware check
             ttl_seconds = 3600
-            if req.resolved_at and (datetime.now(timezone.utc) - req.resolved_at).total_seconds() > ttl_seconds:
-                return ToolResult(success=False, data=None, error="Approval has expired.")
+            if req.resolved_at:
+                resolved_at = req.resolved_at
+                if resolved_at.tzinfo is None:
+                    resolved_at = resolved_at.replace(tzinfo=timezone.utc)
+                if (datetime.now(timezone.utc) - resolved_at).total_seconds() > ttl_seconds:
+                    return ToolResult(success=False, data=None, error="Approval has expired.")
                 
-            # Fix #1: Approved arguments scoping payload check
+            # Fix #1: Approved arguments scoping payload check (avoid blind redacted-value collisions)
             redacted_arguments = _redact_input(arguments)
+            def _contains_redacted(val) -> bool:
+                if isinstance(val, dict):
+                    return any(_contains_redacted(v) for v in val.values())
+                if isinstance(val, list):
+                    return any(_contains_redacted(v) for v in val)
+                return val == "***REDACTED***"
+
             if req.tool_input != redacted_arguments:
-                logger.warning("approval_argument_mismatch", requested=redacted_arguments, approved=req.tool_input)
+                logger.warning("approval_argument_mismatch", tool=tool_name, approval_id=str(approval_id))
                 return ToolResult(success=False, data=None, error="Approved arguments do not match execution request.")
+            if _contains_redacted(redacted_arguments) and req.tool_input != arguments:
+                logger.warning("approval_redacted_argument_collision_blocked", tool=tool_name, approval_id=str(approval_id))
+                return ToolResult(
+                    success=False,
+                    data=None,
+                    error="Cannot safely verify redacted sensitive arguments against approval record.",
+                )
+
+            # Atomic single-use claim BEFORE execution prevents concurrent double-spend of an approval.
+            claim_stmt = (
+                update(ApprovalRequestModel)
+                .where(
+                    ApprovalRequestModel.id == approval_id,
+                    ApprovalRequestModel.user_id == user_id,
+                    ApprovalRequestModel.tool_name == tool_name,
+                    ApprovalRequestModel.status == "approved",
+                )
+                .values(status="consumed", resolved_at=datetime.now(timezone.utc))
+                .returning(ApprovalRequestModel.id)
+            )
+            claimed = (await db.execute(claim_stmt)).scalar_one_or_none()
+            await db.commit()
+            if not claimed:
+                return ToolResult(success=False, data=None, error="Approval has already been consumed.")
         else:
             perm_res = await self.permission_manager.check_permission(db, user_id, tool_name, tool.risk_level)
             if not perm_res.allowed:
@@ -102,8 +137,7 @@ class ToolExecutor:
                 return ToolResult(success=False, data=None, error=f"Permission denied: {perm_res.reason}")
                 
         # 4. Limits
-        # Fix #8: Warn loudly if deploying without rate limits
-        logger.warning("rate_limiting_not_implemented", tool=tool_name, user_id=str(user_id))
+        logger.debug("rate_limiting_check_skipped_not_configured", tool=tool_name, user_id=str(user_id))
         
         # 5. Execute
         try:
@@ -118,18 +152,6 @@ class ToolExecutor:
                 result = ToolResult(success=True, data=result)
         except Exception as e:
             result = ToolResult(success=False, data=None, error=f"Execution error: {str(e)}")
-            
-        # Fix #2: Single-use consumption (Burn the approval ID after successful execution)
-        if approval_id and result.success:
-            try:
-                stmt = update(ApprovalRequestModel).where(ApprovalRequestModel.id == approval_id).values(
-                    status="consumed",
-                    resolved_at=datetime.now(timezone.utc)
-                )
-                await db.execute(stmt)
-                await db.commit()
-            except Exception as e:
-                logger.error("approval_burn_failed", error=str(e), approval_id=str(approval_id))
             
         # 6. Log execution
         duration_ms = int((time.time() - start_time) * 1000)

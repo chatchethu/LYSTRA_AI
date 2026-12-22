@@ -1,4 +1,4 @@
-﻿from typing import Dict, Any, Type
+﻿from typing import Dict, Any, Optional, Type
 from pydantic import BaseModel, create_model, Field
 
 def json_schema_to_pydantic(name: str, schema: Dict[str, Any]) -> Type[BaseModel]:
@@ -8,10 +8,10 @@ def json_schema_to_pydantic(name: str, schema: Dict[str, Any]) -> Type[BaseModel
     """
     fields = {}
     properties = schema.get("properties", {})
-    required = schema.get("required", [])
+    required = set(schema.get("required", []))
 
     for field_name, field_info in properties.items():
-        field_type = str
+        field_type: Any = str
         t = field_info.get("type", "string")
         if t == "integer": field_type = int
         elif t == "number": field_type = float
@@ -20,8 +20,23 @@ def json_schema_to_pydantic(name: str, schema: Dict[str, Any]) -> Type[BaseModel
         elif t == "object": field_type = dict
 
         is_required = field_name in required
-        default_val = field_info.get("default", ...) if is_required else field_info.get("default", None)
-        
-        fields[field_name] = (field_type, Field(default=default_val, description=field_info.get("description", "")))
+        has_default = "default" in field_info
+        if is_required and not has_default:
+            fields[field_name] = (
+                field_type,
+                Field(..., description=field_info.get("description", "")),
+            )
+        elif has_default:
+            default_val = field_info["default"]
+            effective_type = Optional[field_type] if default_val is None else field_type
+            fields[field_name] = (
+                effective_type,
+                Field(default=default_val, description=field_info.get("description", "")),
+            )
+        else:
+            fields[field_name] = (
+                Optional[field_type],
+                Field(default=None, description=field_info.get("description", "")),
+            )
 
     return create_model(name, **fields)

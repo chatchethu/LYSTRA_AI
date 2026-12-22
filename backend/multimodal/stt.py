@@ -57,7 +57,7 @@ class SpeechToText:
         # Try defaulting to "en-IN" if not explicitly specified elsewhere
         data["language_code"] = "en-IN"
 
-        headers = {"api-subscription-key": settings.SARVAM_API_KEY}
+        headers = {"api-subscription-key": api_key}
 
         try:
             async with httpx.AsyncClient(timeout=90.0) as client:

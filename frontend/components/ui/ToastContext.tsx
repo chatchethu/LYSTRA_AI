@@ -3,6 +3,7 @@
 import React, { createContext, useContext, useState, useCallback, ReactNode } from "react";
 import { X } from "lucide-react";
 import { getFriendlyErrorMessage } from "@/lib/api/errors";
+import { safeRandomUUID } from "@/lib/utils/uuid";
 import { motion, AnimatePresence } from "framer-motion";
 
 interface Toast {
@@ -13,7 +14,7 @@ interface Toast {
 
 interface ToastContextType {
   showToast: (message: string, type?: "success" | "error" | "info") => void;
-  showErrorToast: (error: any) => void;
+  showErrorToast: (error: unknown) => void;
 }
 
 const ToastContext = createContext<ToastContextType | undefined>(undefined);
@@ -22,16 +23,21 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
 
   const showToast = useCallback((message: string, type: "success" | "error" | "info" = "info") => {
-    const id = crypto.randomUUID();
+    const id = safeRandomUUID();
     setToasts((prev) => [...prev, { id, message, type }]);
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 5000);
   }, []);
 
-  const showErrorToast = useCallback((error: any) => {
-    const code = error?.code || "SERVER_ERROR";
-    showToast(getFriendlyErrorMessage(code, error?.message), "error");
+  const showErrorToast = useCallback((error: unknown) => {
+    if (typeof error === "string") {
+      showToast(error, "error");
+      return;
+    }
+    const errObj = error as { code?: string; message?: string } | null | undefined;
+    const code = errObj?.code || "SERVER_ERROR";
+    showToast(getFriendlyErrorMessage(code, errObj?.message), "error");
   }, [showToast]);
 
   return (

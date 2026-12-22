@@ -1,13 +1,15 @@
 "use client";
 
-import { useState, useRef } from "react";
-import { X, FileText, Image as ImageIcon, Loader2, CheckCircle, AlertCircle, Paperclip } from "lucide-react";
+import { useRef } from "react";
+import { X, Loader2, CheckCircle, AlertCircle, Paperclip } from "lucide-react";
+import { useToast } from "@/components/ui/ToastContext";
 
 export interface AttachedFile {
   file_id: string;
   filename: string;
   type: "image" | "pdf" | "document";
   status: "uploading" | "ready" | "failed";
+  file_url?: string;
   page_count?: number;
   error?: string;
 }
@@ -17,11 +19,14 @@ interface FileAttachmentProps {
   onRemove: () => void;
 }
 
-const FILE_ICONS = {
-  image: <ImageIcon className="w-3.5 h-3.5" />,
-  pdf: <FileText className="w-3.5 h-3.5" />,
-  document: <FileText className="w-3.5 h-3.5" />,
-};
+interface FileUploadResponse {
+  file_id: string;
+  filename: string;
+  type: string;
+  status: string;
+  page_count?: number | null;
+  error?: string | null;
+}
 
 const FILE_EMOJIS = {
   image: "🖼️",
@@ -88,6 +93,7 @@ const ALLOWED_EXT = ".jpg,.jpeg,.png,.webp,.pdf,.doc,.docx";
 
 export function FilePicker({ onFileAttached, disabled }: FilePickerProps) {
   const inputRef = useRef<HTMLInputElement>(null);
+  const { showErrorToast } = useToast();
 
   const handleFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -98,11 +104,11 @@ export function FilePicker({ onFileAttached, disabled }: FilePickerProps) {
 
     // Validate on client before uploading
     if (!ALLOWED_TYPES.includes(file.type) && file.type !== "") {
-      alert(`Unsupported file type. Allowed: JPG, PNG, WEBP, PDF, DOC, DOCX`);
+      showErrorToast("Unsupported file type. Allowed: JPG, PNG, WEBP, PDF, DOC, DOCX");
       return;
     }
     if (file.size > 50 * 1024 * 1024) {
-      alert("File is too large. Maximum is 50 MB.");
+      showErrorToast("File is too large. Maximum is 50 MB.");
       return;
     }
 
@@ -123,7 +129,7 @@ export function FilePicker({ onFileAttached, disabled }: FilePickerProps) {
       const formData = new FormData();
       formData.append("file", file);
       const { filesClient } = await import("@/lib/api/files");
-      const res = await filesClient.upload(formData) as any;
+      const res = (await filesClient.upload(formData)) as FileUploadResponse;
 
       onFileAttached({
         file_id: res.file_id,
@@ -133,13 +139,13 @@ export function FilePicker({ onFileAttached, disabled }: FilePickerProps) {
         page_count: res.page_count ?? undefined,
         error: res.error ?? undefined,
       });
-    } catch (err: any) {
+    } catch (err: unknown) {
       onFileAttached({
         file_id: tempId,
         filename: file.name,
         type: fileType,
         status: "failed",
-        error: err.data?.detail || "Network error — could not upload file",
+        error: err instanceof Error && err.message ? err.message : "Network error — could not upload file",
       });
     }
   };

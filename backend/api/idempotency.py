@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.auth.dependencies import get_db_session, get_current_user
 from backend.db.models.user import User
 from backend.db.models.idempotency import IdempotencyKey
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 async def check_idempotency(
     request: Request,
@@ -38,10 +38,14 @@ async def check_idempotency(
             return idem_record.result
         elif idem_record.status == "started":
             # Check expiration
-            if datetime.utcnow() > idem_record.expiration:
+            exp = idem_record.expiration
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=timezone.utc)
+            now = datetime.now(timezone.utc)
+            if now > exp:
                 # Expired lock, we can retry
                 idem_record.request_hash = req_hash
-                idem_record.expiration = datetime.utcnow() + timedelta(minutes=5)
+                idem_record.expiration = now + timedelta(minutes=5)
                 await db.commit()
                 return None
             else:
@@ -53,7 +57,7 @@ async def check_idempotency(
         user_id=user.id,
         request_hash=req_hash,
         status="started",
-        expiration=datetime.utcnow() + timedelta(minutes=5)
+        expiration=datetime.now(timezone.utc) + timedelta(minutes=5)
     )
     db.add(new_record)
     await db.commit()

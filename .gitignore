@@ -25,3 +25,15 @@ Thumbs.db
 # DB
 *.sqlite3
 *.db
+
+# Uploads, logs, & local artifacts (never commit user data)
+uploads/
+uploads_local/
+uploads_test_tmp/
+offline_eval_logs/
+runtime-logs/
+.pytest_cache/
+*.log
+frontend/test-results/
+frontend/tsconfig.tsbuildinfo
+frontend/*.zip

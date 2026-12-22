@@ -2,8 +2,8 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 import os
 
-# Default to Asia/Kolkata or use environment variable if provided
-DEFAULT_TIMEZONE = os.getenv("TZ", "Asia/Kolkata")
+# Default to UTC or use environment variable if provided
+DEFAULT_TIMEZONE = os.getenv("TZ", "UTC")
 
 def get_current_datetime() -> datetime:
     return datetime.now(ZoneInfo(DEFAULT_TIMEZONE))

@@ -14,8 +14,14 @@ export class ResponseErrorBoundary extends Component<Props, State> {
     hasError: false
   };
 
-  public static getDerivedStateFromError(_: Error): State {
+  public static getDerivedStateFromError(): State {
     return { hasError: true };
+  }
+
+  public componentDidUpdate(prevProps: Props) {
+    if (this.state.hasError && (prevProps.fallbackContent !== this.props.fallbackContent || prevProps.children !== this.props.children)) {
+      this.setState({ hasError: false });
+    }
   }
 
   public componentDidCatch(error: Error, errorInfo: ErrorInfo) {

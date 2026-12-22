@@ -32,16 +32,14 @@ def create_celery_app() -> Celery:
             'backend.workers.tasks.process_chat_task': {'queue': 'interactive', 'priority': 9},
             'backend.workers.tasks.execute_agent_task': {'queue': 'agent_tasks', 'priority': 5},
             'backend.workers.tasks.process_file_upload': {'queue': 'document_processing', 'priority': 3},
-            'backend.workers.tasks.process_memory': {'queue': 'memory_processing', 'priority': 2},
-            'backend.workers.tasks.process_scheduled_tasks': {'queue': 'scheduled', 'priority': 1},
-            'backend.workers.tasks.recover_lost_tasks': {'queue': 'scheduled'},
+            'backend.workers.tasks.cleanup_expired_memories_task': {'queue': 'scheduled', 'priority': 1},
         },
         beat_schedule={
-            'process-scheduled-tasks': {
-                'task': 'backend.workers.tasks.process_scheduled_tasks',
-                'schedule': 60.0,  # every minute
+            'cleanup-expired-memories-every-6h': {
+                'task': 'backend.workers.tasks.cleanup_expired_memories_task',
+                'schedule': 21600.0,
             },
-        }
+        },
     )
     return app
 

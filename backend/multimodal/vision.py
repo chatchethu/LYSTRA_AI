@@ -100,15 +100,9 @@ class VisionProcessor:
         return base64.b64encode(image_data).decode('utf-8')
         
     async def _call_llm_with_image(self, prompt: str, base64_image: str) -> str:
-        # Mock LLM API call formatting
-        messages = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt},
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{base64_image}"}}
-                ]
-            }
-        ]
-        response = await self.llm_gateway.chat(messages=messages, model="qwen2.5vl:3b")
-        return response.choices[0].message.content
+        from backend.config import get_settings
+        import base64 as _b64
+
+        image_bytes = _b64.b64decode(base64_image)
+        model = get_settings().OLLAMA_VISION_MODEL
+        return await self.llm_gateway.vision(prompt=prompt, image_bytes=image_bytes, model=model)

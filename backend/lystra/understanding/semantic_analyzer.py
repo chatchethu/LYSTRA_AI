@@ -1,6 +1,7 @@
 from typing import Optional, List
 import structlog
 import json
+import re
 import asyncio
 import random
 from pydantic import ValidationError
@@ -97,10 +98,156 @@ Output MUST be strictly valid JSON matching this schema exactly:
 }}
 Only output the JSON object. No markdown fences, no prose."""
 
+    def _fast_classify(self, message: str, recent_context: Optional[List[dict]] = None) -> Optional[SemanticUnderstanding]:
+        """Deterministic zero-latency classification for clear greetings and straightforward prompts."""
+        text = (message or "").strip()
+        lower = text.lower().rstrip("!.?, ")
+
+        greetings = {
+            "hi", "hello", "hey", "hii", "helo", "hola", "yo", "gm", "howdy", "sup",
+            "hey hi", "hi there", "hello there", "hey there",
+            "good morning", "good afternoon", "good evening", "morning",
+            "evening", "how are you", "thanks", "thank you", "thx", "ok", "okay",
+            "cool", "got it", "bye", "goodbye",
+        }
+        greeting_tokens = {"hi", "hey", "hello", "hola", "yo", "gm", "howdy", "sup", "ok", "thanks", "thx"}
+        if lower in greetings or (
+            0 < len(lower.split()) <= 2 and all(w in greeting_tokens for w in lower.split())
+        ):
+            return SemanticUnderstanding(
+                goal="Respond politely to greeting or acknowledgment",
+                intent=HierarchicalIntent(primary=PrimaryIntent.CONVERSATION, secondary="greeting"),
+                topic="conversation",
+                subtopic="greeting",
+                entities=[],
+                constraints=[],
+                requested_output=None,
+                urgency="low",
+                ambiguity=0.0,
+                confidence=0.98,
+                context_dependency=0.1,
+                user_emotion="neutral",
+                user_tone="casual",
+                subject_sensitivity="low",
+                is_fallback=False,
+                failure_reason=None,
+            )
+
+        # Defer to the LLM whenever emotional, personal, health, grief, urgent,
+        # sensitive, or frustrated cues are present so emotion/sensitivity/urgency
+        # are analyzed properly instead of hardcoded to neutral/low.
+        sensitive_or_emotional_re = re.compile(
+            r"\b("
+            r"sad|grief|grieving|mourning|died|death|passed\s+away|funeral|loss|cry|crying|"
+            r"depressed|depression|anxious|anxiety|panic|worried|scared|afraid|terrified|"
+            r"stressed|overwhelmed|heartbroken|lonely|miserable|suicidal|suicide|self[- ]harm|"
+            r"angry|furious|frustrated|frustrating|annoyed|fed\s+up|upset|disappointed|"
+            r"excited|thrilled|celebrate|promoted|engaged|married|pregnant|congrats|happy|"
+            r"i\s+feel|i'm\s+feeling|im\s+feeling|i\s+am\s+feeling|can't\s+cope|cant\s+cope|"
+            r"i'm\s+stuck|im\s+stuck|nothing\s+works|still\s+broken|still\s+failing|ugh|wtf|"
+            r"pain|symptom|symptoms|diagnosis|diagnose|doctor|hospital|medicine|medication|"
+            r"surgery|cancer|diabetes|fever|bleeding|injury|injured|sick|illness|"
+            r"mental\s+health|therapy|therapist|prescription|overdose|allergy|allergic|infection|"
+            r"divorce|breakup|broke\s+up|relationship|fired|laid\s+off|bankrupt|debt|eviction|"
+            r"lawsuit|arrested|legal|lawyer|abuse|assault|scam|scammed|hacked|stolen|trauma|"
+            r"urgent|urgently|asap|immediately|emergency|crisis|help\s+me|911|right\s+now"
+            r")\b",
+            re.IGNORECASE,
+        )
+        if sensitive_or_emotional_re.search(text):
+            return None
+
+        # If there is prior conversation context, short follow-ups (like "all areas", "yes", "explain this",
+        # "what next", "more") should fast-path immediately so the main model answers directly from history
+        # instead of burning ~30s on an extra JSON-classification LLM call.
+        words = lower.split()
+        if recent_context and len(text) > 0:
+            if any(k in lower for k in ("compare ", "difference between", " vs ", "versus ")):
+                primary, sec = PrimaryIntent.COMPARISON, "comparison"
+            elif any(k in lower for k in ("error", "traceback", "exception", "bug", "debug", "fix ", "not working", "failed")):
+                primary, sec = PrimaryIntent.PROBLEM_SOLVING, "troubleshooting"
+            elif any(k in lower for k in ("write ", "create ", "generate ", "draft ", "build ", "implement ", "code ")):
+                primary, sec = PrimaryIntent.CREATION, "code" if any(c in lower for c in ("python", "js", "ts", "sql", "code", "api", "function", "script")) else "content"
+            elif any(k in lower for k in ("plan ", "roadmap", "strategy", "schedule")):
+                primary, sec = PrimaryIntent.PLANNING, "planning"
+            elif any(k in lower for k in ("explain ", "how does ", "how do ", "how to ", "why does ", "why do ")):
+                primary, sec = PrimaryIntent.EXPLANATION, "explanation"
+            else:
+                primary, sec = PrimaryIntent.INFORMATION, "general"
+
+            return SemanticUnderstanding(
+                goal=text[:200],
+                intent=HierarchicalIntent(primary=primary, secondary=sec),
+                topic=sec,
+                subtopic=sec,
+                entities=[],
+                constraints=[],
+                requested_output=None,
+                urgency="low",
+                ambiguity=0.1,
+                confidence=0.92,
+                context_dependency=0.85,
+                user_emotion="neutral",
+                user_tone="casual",
+                subject_sensitivity="low",
+                is_fallback=False,
+                failure_reason=None,
+            )
+
+        # Standalone ambiguous 1-2 word prompts without prior context
+        ambiguous_followups = {"why", "how", "what", "explain", "more", "what next", "what should i do", "then what"}
+        if lower in ambiguous_followups:
+            return None
+
+        # Clear self-contained prompts (questions, coding, explanations, comparisons, creation)
+        if len(words) >= 2:
+            if any(k in lower for k in ("compare ", "difference between", " vs ", "versus ")):
+                primary, sec = PrimaryIntent.COMPARISON, "comparison"
+            elif any(k in lower for k in ("error", "traceback", "exception", "bug", "debug", "fix ", "not working", "failed")):
+                primary, sec = PrimaryIntent.PROBLEM_SOLVING, "troubleshooting"
+            elif any(k in lower for k in ("write ", "create ", "generate ", "draft ", "build ", "implement ", "code ")):
+                primary, sec = PrimaryIntent.CREATION, "code" if any(c in lower for c in ("python", "js", "ts", "sql", "code", "api", "function", "script")) else "content"
+            elif any(k in lower for k in ("plan ", "roadmap", "strategy", "schedule")):
+                primary, sec = PrimaryIntent.PLANNING, "planning"
+            elif any(k in lower for k in ("explain ", "how does ", "how do ", "how to ", "why does ", "why do ")):
+                primary, sec = PrimaryIntent.EXPLANATION, "explanation"
+            elif any(k in lower for k in ("what is ", "what are ", "benefits of ", "advantages of ", "list ", "summarize ", "who is ", "when ")):
+                primary, sec = PrimaryIntent.INFORMATION, "information"
+            else:
+                primary, sec = PrimaryIntent.INFORMATION, "general"
+
+            return SemanticUnderstanding(
+                goal=text[:200],
+                intent=HierarchicalIntent(primary=primary, secondary=sec),
+                topic=sec,
+                subtopic=sec,
+                entities=[],
+                constraints=[],
+                requested_output=None,
+                urgency="low",
+                ambiguity=0.05,
+                confidence=0.92,
+                context_dependency=0.0,
+                user_emotion="neutral",
+                user_tone="formal" if "?" in text else "technical",
+                subject_sensitivity="low",
+                is_fallback=False,
+                failure_reason=None,
+            )
+
+        return None
+
     async def analyze(self, message: str, recent_context: Optional[List[dict]] = None) -> SemanticUnderstanding:
-        # NOTE: message[:50] preview is logged at info level — review against your
-        # data-handling policy if user messages may contain PII.
-        logger.info("semantic_analysis_started", message_preview=message[:50])
+        logger.info("semantic_analysis_started", message_len=len(message or ""))
+
+        fast_result = self._fast_classify(message, recent_context)
+        if fast_result is not None:
+            logger.info(
+                "semantic_analysis_fast_path",
+                primary=fast_result.intent.primary.value,
+                secondary=fast_result.intent.secondary,
+            )
+            return fast_result
 
         # Guard limits
         message = message[:4000]
@@ -121,7 +268,7 @@ Only output the JSON object. No markdown fences, no prose."""
         for attempt in range(1, max_attempts + 1):
             try:
                 response_text = await asyncio.wait_for(
-                    self.llm.chat(messages, temperature=0.1),
+                    self.llm.chat(messages, temperature=0.1, format="json", num_predict=220),
                     timeout=self.settings.SEMANTIC_ANALYSIS_TIMEOUT_S,
                 )
 
@@ -146,6 +293,11 @@ Only output the JSON object. No markdown fences, no prose."""
 
                 clean_text = clean_text[start_idx : end_idx + 1]
                 data = json.loads(clean_text)
+
+                if isinstance(data, dict) and isinstance(data.get("intent"), str):
+                    data["intent"] = {"primary": data["intent"], "secondary": "general"}
+                elif isinstance(data, dict) and isinstance(data.get("intent"), dict) and not data["intent"].get("secondary"):
+                    data["intent"]["secondary"] = "general"
 
                 # LLMSemanticOutput validates ONLY the fields the prompt asked for.
                 # It is intentionally NOT a subclass of SemanticUnderstanding — that
@@ -189,9 +341,10 @@ Only output the JSON object. No markdown fences, no prose."""
             except ValidationError as e:
                 # Log the raw intent value separately so we can track model drift
                 # (hallucinated enum values) vs structural malformation in dashboards.
-                raw_intent = (
-                    data.get("intent", {}).get("primary") if isinstance(data, dict) else None
-                )
+                raw_intent = None
+                if isinstance(data, dict):
+                    intent_val = data.get("intent")
+                    raw_intent = intent_val.get("primary") if isinstance(intent_val, dict) else intent_val
                 logger.warning(
                     "semantic_analysis_validation_error",
                     error=str(e),

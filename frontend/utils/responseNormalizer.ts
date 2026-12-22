@@ -31,13 +31,11 @@ export function normalizeResponse(raw: string): string {
   //   **Word Words:**      (standalone bold label followed by colon)
   //
   // We only strip lines that look like pure heading/label lines (no prose after them).
+  // Strip only known internal LLM planning-stage leaks (preserve legitimate bold headers like **Summary:**)
   text = text
-    // "* SomeLabel*" or "* SomeLabel *" on its own line
-    .replace(/^\*\s+[A-Z][A-Za-z\s]+\*\s*$/gm, "")
-    // "* **SomeLabel**" or "- **SomeLabel**" lines
-    .replace(/^[*-]\s+\*{1,2}[A-Z][A-Za-z\s:]+\*{1,2}\s*$/gm, "")
-    // "**SomeLabel:**" standalone bold labels with trailing colon
-    .replace(/^\*{1,2}[A-Z][A-Za-z\s]+:\*{1,2}\s*$/gm, "");
+    .replace(/^\*\s+(User Request Validation|Breaking the Loop|Internal Analysis|Step Validation)\*?\s*$/gm, "")
+    .replace(/^[*-]\s+\*{1,2}(User Request Validation|Breaking the Loop|Internal Analysis|Step Validation):?\*{1,2}\s*$/gm, "")
+    .replace(/^\*{1,2}(User Request Validation|Breaking the Loop|Internal Analysis|Step Validation):?\*{1,2}\s*$/gm, "");
 
   // Collapse any double-blank lines created by the stripping
   text = text.replace(/\n{3,}/g, "\n\n");

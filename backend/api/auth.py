@@ -1,16 +1,51 @@
-﻿from fastapi import APIRouter, Depends, HTTPException, Request, Response
+﻿from uuid import UUID as _UUID
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.security import OAuth2PasswordRequestForm
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from pydantic import BaseModel
+import jwt
+import structlog
 
-from backend.schemas.user import UserCreate, UserUpdate, UserResponse, Token, TokenRefresh
+from backend.config import get_settings
+from backend.schemas.user import UserCreate, UserUpdate, UserResponse, Token
 from backend.crud import user
 from backend.auth.dependencies import get_db_session, get_current_user
-
-router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
-
 from backend.auth.service import AuthService
 
+logger = structlog.get_logger(__name__)
+router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 auth_service = AuthService()
+
+
+def _set_auth_cookies(response: Response, access_token: str, refresh_token: str) -> None:
+    settings = get_settings()
+    response.set_cookie(
+        key="access_token",
+        value=access_token,
+        httponly=True,
+        secure=bool(settings.COOKIE_SECURE),
+        samesite="lax",
+        max_age=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+    )
+    response.set_cookie(
+        key="refresh_token",
+        value=refresh_token,
+        httponly=True,
+        secure=bool(settings.COOKIE_SECURE),
+        samesite="lax",
+        max_age=settings.JWT_REFRESH_TOKEN_EXPIRE_DAYS * 86400,
+    )
+
+
+def _extract_access_token(request: Request) -> str | None:
+    token = request.cookies.get("access_token")
+    if token:
+        return token
+    auth_header = request.headers.get("Authorization")
+    if auth_header and auth_header.startswith("Bearer "):
+        return auth_header[7:]
+    return None
+
 
 @router.post("/register", response_model=Token)
 async def register(
@@ -20,31 +55,32 @@ async def register(
 ):
     existing_user = await user.get_by_email(db, email=user_in.email)
     if existing_user:
-        raise HTTPException(status_code=400, detail="Email already registered")
-    
+        raise HTTPException(status_code=409, detail="Email already registered")
+
     existing_username = await user.get_by_username(db, username=user_in.username)
     if existing_username:
-        raise HTTPException(status_code=400, detail="Username already taken")
-        
-    new_user = await user.create_with_password(db, obj_in=user_in)
-    
+        raise HTTPException(status_code=409, detail="Username already taken")
+
+    try:
+        new_user = await user.create_with_password(db, obj_in=user_in)
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="Email or username already registered")
+
     access_token = auth_service.create_access_token(new_user.id, new_user.email)
     refresh_token = auth_service.create_refresh_token(new_user.id)
-    
-    response.set_cookie(key="access_token", value=access_token, httponly=True, secure=False, samesite='lax', max_age=604800)
-    response.set_cookie(key="refresh_token", value=refresh_token, httponly=True, secure=False, samesite='lax', max_age=2592000)
-    
+    _set_auth_cookies(response, access_token, refresh_token)
+
     return {
         "access_token": access_token,
         "refresh_token": refresh_token,
         "user": {
             "id": str(new_user.id),
             "email": new_user.email,
-            "username": new_user.username
-        }
+            "username": new_user.username,
+        },
     }
 
-from fastapi.security import OAuth2PasswordRequestForm
 
 @router.post("/login", response_model=Token)
 async def login(
@@ -55,22 +91,21 @@ async def login(
     auth_user = await user.authenticate(db, email=form_data.username, password=form_data.password)
     if not auth_user:
         raise HTTPException(status_code=401, detail="Incorrect email or password")
-    
+
     access_token = auth_service.create_access_token(auth_user.id, auth_user.email)
     refresh_token = auth_service.create_refresh_token(auth_user.id)
-    
-    response.set_cookie(key="access_token", value=access_token, httponly=True, secure=False, samesite='lax', max_age=604800)
-    response.set_cookie(key="refresh_token", value=refresh_token, httponly=True, secure=False, samesite='lax', max_age=2592000)
-    
+    _set_auth_cookies(response, access_token, refresh_token)
+
     return {
         "access_token": access_token,
         "refresh_token": refresh_token,
         "user": {
             "id": str(auth_user.id),
             "email": auth_user.email,
-            "username": auth_user.username
-        }
+            "username": auth_user.username,
+        },
     }
+
 
 @router.post("/refresh", response_model=UserResponse)
 async def refresh_token(
@@ -78,45 +113,62 @@ async def refresh_token(
     response: Response,
     db: AsyncSession = Depends(get_db_session)
 ):
+    refresh_tok = request.cookies.get("refresh_token")
+    if not refresh_tok:
+        raise HTTPException(status_code=401, detail="No refresh token cookie found")
+
+    new_access, new_refresh = await auth_service.refresh_tokens(refresh_tok, db)
+    _set_auth_cookies(response, new_access, new_refresh)
+
     try:
-        refresh_token = request.cookies.get("refresh_token")
-        if not refresh_token:
-            raise HTTPException(status_code=401, detail="No refresh token cookie found")
-            
-        new_access, new_refresh = await auth_service.refresh_tokens(refresh_token, db)
-        
-        response.set_cookie(key="access_token", value=f"Bearer {new_access}", httponly=True, secure=False, samesite='lax', max_age=604800)
-        response.set_cookie(key="refresh_token", value=new_refresh, httponly=True, secure=False, samesite='lax', max_age=2592000)
-        
         payload = auth_service.decode_token(new_access)
-        from uuid import UUID as _UUID
-        from backend.crud import user as crud_user
-        db_user = await crud_user.get(db, id=_UUID(payload["sub"]))
-        return db_user
-    except HTTPException:
-        raise
-    except Exception as e:
+        user_id = _UUID(payload["sub"])
+    except (jwt.PyJWTError, KeyError, ValueError):
         raise HTTPException(status_code=401, detail="Invalid refresh token")
+
+    db_user = await user.get(db, id=user_id)
+    if not db_user or not db_user.is_active:
+        raise HTTPException(status_code=401, detail="User not found or inactive")
+    return db_user
 
 
 @router.post("/logout")
 async def logout(request: Request, response: Response):
-    refresh_token = request.cookies.get("refresh_token")
-    if refresh_token:
+    settings = get_settings()
+    access_tok = _extract_access_token(request)
+    if access_tok:
         try:
-            await auth_service.revoke_refresh_token(refresh_token)
-        except Exception:
+            await auth_service.revoke_token(access_tok)
+        except HTTPException:
             pass
-            
-    response.delete_cookie("access_token")
-    response.delete_cookie("refresh_token")
+        except Exception as exc:
+            logger.warning("logout_access_revoke_failed", error=str(exc))
+
+    refresh_tok = request.cookies.get("refresh_token")
+    if refresh_tok:
+        try:
+            await auth_service.revoke_refresh_token(refresh_tok)
+        except HTTPException:
+            pass
+        except Exception as exc:
+            logger.warning("logout_refresh_revoke_failed", error=str(exc))
+
+    cookie_kwargs = {
+        "httponly": True,
+        "secure": bool(settings.COOKIE_SECURE),
+        "samesite": "lax",
+    }
+    response.delete_cookie("access_token", **cookie_kwargs)
+    response.delete_cookie("refresh_token", **cookie_kwargs)
     return {"msg": "Successfully logged out"}
+
 
 @router.get("/me", response_model=UserResponse)
 async def get_me(current_user: UserResponse = Depends(get_current_user)):
     if not current_user:
         raise HTTPException(status_code=401, detail="Not authenticated")
     return current_user
+
 
 @router.patch("/me", response_model=UserResponse)
 async def update_me(

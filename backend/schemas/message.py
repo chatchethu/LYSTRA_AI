@@ -1,6 +1,6 @@
 from uuid import UUID
 from datetime import datetime
-from pydantic import BaseModel, Field, AliasChoices
+from pydantic import BaseModel, Field, AliasChoices, model_validator
 from typing import Optional, List, Any, Dict
 
 class MessageBase(BaseModel):
@@ -33,9 +33,31 @@ class MessageResponse(MessageBase):
     
     model_config = {"from_attributes": True, "populate_by_name": True}
 
+class MessageAttachment(BaseModel):
+    file_id: str
+    filename: str
+    file_type: str = "document"
+    file_url: str
+
+
 class ChatRequest(BaseModel):
-    message: str = Field(..., min_length=1, max_length=30000, strip_whitespace=True)
+    message: str = Field(default="", max_length=30000)
     conversation_id: Optional[UUID] = None
+    file_id: Optional[UUID] = None
+    file_ids: Optional[List[UUID]] = None
+    attachments: Optional[List[MessageAttachment]] = None
+    user_location: Optional[str] = Field(default=None, max_length=200)
+    user_timezone: Optional[str] = Field(default=None, max_length=64)
+    style_modifier: Optional[str] = Field(default=None, max_length=500)
+    polish_english_only: bool = False
+
+    @model_validator(mode="after")
+    def validate_message_or_attachment(self) -> "ChatRequest":
+        self.message = (self.message or "").strip()
+        has_file = bool(self.file_id or self.file_ids or self.attachments)
+        if not self.message and not has_file:
+            raise ValueError("Message text or file attachment is required.")
+        return self
 
 class ChatResponse(BaseModel):
     message: MessageResponse

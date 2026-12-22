@@ -15,8 +15,13 @@ class EntityExtractor:
             # In a real implementation, a fast LLM or SpaCy model would map this.
             # Mocking the resolution using the most recent important entity.
             if state.important_entities:
-                last_entity_key = list(state.important_entities.keys())[-1]
-                last_entity_val = state.important_entities[last_entity_key]
+                if isinstance(state.important_entities, dict):
+                    last_entity_key = list(state.important_entities.keys())[-1]
+                    last_entity_val = state.important_entities[last_entity_key]
+                elif isinstance(state.important_entities, list):
+                    last_entity_val = str(state.important_entities[-1])
+                else:
+                    last_entity_val = str(state.important_entities)
                 resolved["that"] = last_entity_val
                 resolved["it"] = last_entity_val
                 

@@ -18,16 +18,16 @@ class CRUDConversation(CRUDBase[Conversation, ConversationCreate, ConversationUp
         result = await db.execute(query)
         return result.scalars().first()
 
-    async def update_title(self, db: AsyncSession, id: UUID, title: str) -> Optional[Conversation]:
-        conv = await self.get(db, id=id)
+    async def update_title(self, db: AsyncSession, id: UUID, title: str, user_id: Optional[UUID] = None) -> Optional[Conversation]:
+        conv = await self.get(db, id=id, user_id=user_id)
         if conv:
             conv.title = title
             await db.commit()
             await db.refresh(conv)
         return conv
 
-    async def archive(self, db: AsyncSession, id: UUID) -> bool:
-        conv = await self.get(db, id=id)
+    async def archive(self, db: AsyncSession, id: UUID, user_id: Optional[UUID] = None) -> bool:
+        conv = await self.get(db, id=id, user_id=user_id)
         if conv:
             conv.is_archived = True
             await db.commit()

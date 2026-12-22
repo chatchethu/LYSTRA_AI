@@ -2,22 +2,45 @@ import shutil
 from pathlib import Path
 from backend.tools import BaseTool, ToolPermissionLevel, ToolRiskLevel, ToolResult
 
+
+def _validate_no_symlinks(base_dir: Path, relative_path: Path) -> Path:
+    """Walk each component under base_dir and reject any symlink before resolve()."""
+    current = base_dir
+    for part in relative_path.parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            raise ValueError("Directory traversal (../) is not allowed.")
+        current = current / part
+        if current.is_symlink():
+            raise ValueError("Symlinks are not allowed inside the workspace.")
+    return current
+
+
 def get_secure_path(user_id: str, file_path: str) -> Path:
-    base_dir = Path(f"workspace/{user_id}").resolve()
+    safe_user = str(user_id).strip()
+    if not safe_user or "/" in safe_user or "\\" in safe_user or ".." in safe_user:
+        raise ValueError("Invalid user_id for workspace path.")
+
+    workspace_root = Path("workspace").resolve()
+    base_dir = (workspace_root / safe_user).resolve()
+    if not base_dir.is_relative_to(workspace_root) or base_dir == workspace_root:
+        raise ValueError("Invalid workspace directory.")
     base_dir.mkdir(parents=True, exist_ok=True)
-    
+
     p = Path(file_path)
     if p.is_absolute():
         raise ValueError("Absolute paths are not allowed.")
-        
+
     if ".." in p.parts:
         raise ValueError("Directory traversal (../) is not allowed.")
-        
-    target_path = (base_dir / p).resolve()
-    
-    if not str(target_path).startswith(str(base_dir)):
+
+    candidate = _validate_no_symlinks(base_dir, p)
+    target_path = candidate.resolve()
+
+    if not target_path.is_relative_to(base_dir):
         raise ValueError("Path escapes workspace directory.")
-        
+
     return target_path
 
 class ReadFileTool(BaseTool):
@@ -68,7 +91,7 @@ class WriteFileTool(BaseTool):
                 return ToolResult(success=False, data=None, error="Invalid mode. Allowed: w, a")
             path = get_secure_path(str(user_id), file_path)
             path.parent.mkdir(parents=True, exist_ok=True)
-            with open(path, mode) as f:
+            with open(path, mode, encoding="utf-8") as f:
                 f.write(content)
             return ToolResult(success=True, data={"message": f"Successfully wrote to {file_path}"})
         except Exception as e:
@@ -124,7 +147,12 @@ class DeleteFileTool(BaseTool):
         
     async def execute(self, user_id, task_id, conversation_id, request_id, file_path: str) -> ToolResult:
         try:
+            if not (file_path or "").strip() or Path(file_path).parts in ((), (".",)):
+                return ToolResult(success=False, data=None, error="Refusing to delete workspace root directory.")
+            base_dir = (Path("workspace").resolve() / str(user_id).strip()).resolve()
             path = get_secure_path(str(user_id), file_path)
+            if path == base_dir:
+                return ToolResult(success=False, data=None, error="Refusing to delete workspace root directory.")
             if path.is_file():
                 path.unlink()
                 return ToolResult(success=True, data={"message": f"Deleted {file_path}"})

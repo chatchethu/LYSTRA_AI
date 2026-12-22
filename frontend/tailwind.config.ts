@@ -15,6 +15,7 @@ const config: Config = {
         border: "rgba(255,255,255,0.08)",
         primary: {
           DEFAULT: "#7C3AED",
+          light: "#9F67FF",
           glow: "rgba(124,58,237,0.4)",
         },
         accent: "#06B6D4",

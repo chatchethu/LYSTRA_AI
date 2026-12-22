@@ -1,5 +1,18 @@
-import { SSEParser } from "./sse";
-import { useChatStore, ChatMessage, NovaBlock } from "@/store/chatStore";
+import { SSEParser, SSEEvent } from "./sse";
+import { tryRefreshToken } from "@/lib/api/client";
+import { useChatStore, MessageAttachment } from "@/store/chatStore";
+
+const isNonRetryableStatus = (status?: number): boolean => {
+  if (typeof status !== "number") return false;
+  return status >= 400 && status < 500 && status !== 408 && status !== 429;
+};
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+export interface StreamChatClient {
+  streamUrl: () => string;
+  getStreamHeaders: () => Record<string, string>;
+}
 
 export class StreamManager {
   private parser: SSEParser;
@@ -9,6 +22,8 @@ export class StreamManager {
   private chatRequestId: string | null = null;
   private lastEventId: string | null = null;
   private seenEventIds = new Set<string>();
+  private isStopped = false;
+  private hasAttemptedRefresh = false;
 
   constructor(conversationId: string | null, responseMessageId: string) {
     this.parser = new SSEParser();
@@ -17,22 +32,44 @@ export class StreamManager {
   }
 
   public stop() {
+    this.isStopped = true;
     if (this.abortController) {
       this.abortController.abort();
-      useChatStore.getState().setStreamingStatus("idle");
-      useChatStore.getState().setGenerating(false);
-      useChatStore.getState().updateMessage(this.currentResponseId, { status: "cancelled", isThinking: false });
     }
+    const store = useChatStore.getState();
+    store.setStreamingStatus("idle");
+    store.setGenerating(false);
+    store.updateMessage(this.currentResponseId, { status: "cancelled", isThinking: false, statusText: null });
   }
 
-  public async startStream(userMessage: string, chatClient: any, retryCount = 0): Promise<void> {
-    this.abortController = new AbortController();
+  public async startStream(
+    userMessage: string,
+    chatClient: StreamChatClient,
+    retryCount = 0,
+    styleModifier?: string | null,
+    polishEnglishOnly = false,
+    fileIds?: string[],
+    userLocation?: string | null,
+    attachments?: MessageAttachment[]
+  ): Promise<void> {
+    if (this.isStopped) return;
 
-    if (retryCount === 0) {
-      useChatStore.getState().setStreamingStatus("connecting");
-      useChatStore.getState().setGenerating(true);
-    } else {
-      useChatStore.getState().setStreamingStatus("reconnecting");
+    this.abortController = new AbortController();
+    let willRetry = false;
+
+    const initialStore = useChatStore.getState();
+    if (retryCount === 0 && !this.hasAttemptedRefresh) {
+      initialStore.setStreamingStatus("connecting");
+      initialStore.setGenerating(true);
+    } else if (retryCount > 0) {
+      initialStore.setStreamingStatus("reconnecting");
+    }
+
+    let clientTimezone = "";
+    try {
+      clientTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+    } catch {
+      clientTimezone = "";
     }
 
     try {
@@ -46,18 +83,65 @@ export class StreamManager {
         body: JSON.stringify({
           message: userMessage,
           conversation_id: this.conversationId,
-          stream: true
+          stream: true,
+          ...(userLocation ? { user_location: userLocation } : {}),
+          ...(clientTimezone ? { user_timezone: clientTimezone } : {}),
+          ...(fileIds && fileIds.length > 0 ? { file_ids: fileIds } : {}),
+          ...(attachments && attachments.length > 0 ? { attachments } : {}),
+          ...(styleModifier ? { style_modifier: styleModifier } : {}),
+          ...(polishEnglishOnly ? { polish_english_only: true } : {}),
         }),
         credentials: "include",
         signal: this.abortController.signal
       });
 
+      if (this.isStopped) return;
+
       if (!response.ok) {
-        throw new Error(`Stream connection failed: ${response.statusText}`);
+        // Attempt silent token refresh once on 401 before giving up.
+        if (response.status === 401 && !this.hasAttemptedRefresh && !this.isStopped) {
+          this.hasAttemptedRefresh = true;
+          const refreshed = await tryRefreshToken();
+          if (refreshed && !this.isStopped) {
+            willRetry = true;
+            return await this.startStream(
+              userMessage,
+              chatClient,
+              retryCount,
+              styleModifier,
+              polishEnglishOnly,
+              fileIds,
+              userLocation,
+              attachments
+            );
+          }
+        }
+
+        let detail = response.statusText || "Request failed";
+        try {
+          const errJson = await response.json();
+          if (errJson?.detail) {
+            detail = typeof errJson.detail === "string" ? errJson.detail : JSON.stringify(errJson.detail);
+          }
+        } catch {}
+        const err = new Error(`Stream connection failed: ${detail}`) as Error & { status?: number };
+        err.status = response.status;
+        throw err;
       }
 
       this.chatRequestId = response.headers.get("X-Chat-Request-ID") || this.chatRequestId;
 
+      // If reconnecting without a replay-safe Last-Event-ID, reset partial
+      // assistant output so a fresh server replay does not duplicate tokens.
+      if (retryCount > 0 && !this.lastEventId) {
+        useChatStore.getState().updateMessage(this.currentResponseId, {
+          content: "",
+          blocks: undefined,
+        });
+      }
+
+      // Reset parser per connection so partial trailing bytes from a dropped socket don't corrupt frames.
+      this.parser = new SSEParser();
       useChatStore.getState().setStreamingStatus("streaming");
 
       const reader = response.body?.getReader();
@@ -66,77 +150,144 @@ export class StreamManager {
       if (!reader) throw new Error("No reader available");
 
       let isDone = false;
-      while (!isDone) {
-        const { done, value } = await reader.read();
-        if (done) break;
 
-        const chunk = decoder.decode(value, { stream: true });
-        const events = this.parser.parse(chunk);
-
+      const processEvents = (events: SSEEvent[]) => {
         for (const event of events) {
+          if (this.isStopped) {
+            isDone = true;
+            return;
+          }
           const eventType = event.event || "message";
           // Only replay-safe, server-assigned IDs can be deduplicated. Two
           // ID-less delta events may legitimately contain the same token.
           if (event.id && this.seenEventIds.has(event.id)) {
             continue;
           }
-          if (event.id) this.seenEventIds.add(event.id);
-          if (event.id) this.lastEventId = event.id;
+          if (event.id) {
+            this.seenEventIds.add(event.id);
+            this.lastEventId = event.id;
+          }
           if (event.data === "[DONE]") {
             isDone = true;
-            break;
+            return;
           }
 
           try {
-            const data = JSON.parse(event.data);
+            const data = JSON.parse(event.data) as Record<string, unknown>;
             // Accept both canonical SSE payloads and older {event, payload} envelopes.
-            const normalizedType = data.type || data.event || eventType;
-            const payload = data.payload && typeof data.payload === "object"
-              ? {
-                ...data.payload, ...Object.fromEntries(
-                  ["conversation_id", "message_id", "task_id", "request_id"]
-                    .filter((key) => data[key] !== undefined)
-                    .map((key) => [key, data[key]])
-                )
-              }
-              : data;
+            const normalizedType =
+              (typeof data.type === "string" && data.type) ||
+              (typeof data.event === "string" && data.event) ||
+              eventType;
+            const payload =
+              data.payload && typeof data.payload === "object"
+                ? ({
+                    ...(data.payload as Record<string, unknown>),
+                    ...Object.fromEntries(
+                      ["conversation_id", "message_id", "task_id", "request_id"]
+                        .filter((key) => data[key] !== undefined)
+                        .map((key) => [key, data[key]])
+                    ),
+                  } as Record<string, unknown>)
+                : data;
             this.handleEvent(normalizedType, payload);
-          } catch (e) {
+          } catch {
             // Ignore malformed JSON chunks within events
           }
         }
+      };
+
+      while (!isDone && !this.isStopped) {
+        const { done, value } = await reader.read();
+        if (done) {
+          const finalChunk = decoder.decode();
+          if (finalChunk) {
+            processEvents(this.parser.parse(finalChunk));
+          }
+          if (!isDone) {
+            processEvents(this.parser.flush());
+          }
+          break;
+        }
+
+        const chunk = decoder.decode(value, { stream: true });
+        processEvents(this.parser.parse(chunk));
       }
 
       // If we finished without reading [DONE], the stream disconnected prematurely.
-      // Reconnect if retry count < 3 and not manually aborted.
-      if (!isDone && retryCount < 3 && !this.abortController.signal.aborted) {
+      // Reconnect with exponential backoff if retry count < 3 and not manually stopped.
+      if (!isDone && !this.isStopped && retryCount < 3 && !this.abortController.signal.aborted) {
         console.warn("Stream disconnected unexpectedly, reconnecting...");
-        return this.startStream(userMessage, chatClient, retryCount + 1);
+        willRetry = true;
+        useChatStore.getState().setStreamingStatus("reconnecting");
+        await sleep(1000 * Math.pow(2, retryCount));
+        if (this.isStopped || this.abortController.signal.aborted) {
+          willRetry = false;
+          return;
+        }
+        return await this.startStream(
+          userMessage,
+          chatClient,
+          retryCount + 1,
+          styleModifier,
+          polishEnglishOnly,
+          fileIds,
+          userLocation,
+          attachments
+        );
       }
 
-    } catch (err: any) {
-      if (err.name === "AbortError") {
+    } catch (err: unknown) {
+      const errorObj = typeof err === "object" && err !== null
+        ? (err as { name?: string; status?: number; message?: string })
+        : undefined;
+      if (errorObj?.name === "AbortError" || this.isStopped) {
         console.log("Stream aborted by user");
-        // Status already set in stop()
-      } else {
-        console.error("Stream error:", err);
-        if (retryCount < 3 && !this.abortController?.signal.aborted) {
-          console.warn("Reconnecting due to error...");
-          // Exponential backoff
-          await new Promise(r => setTimeout(r, 1000 * Math.pow(2, retryCount)));
-          return this.startStream(userMessage, chatClient, retryCount + 1);
-        } else {
-          useChatStore.getState().setError(err.message);
-          useChatStore.getState().updateMessage(this.currentResponseId, { status: "failed", isThinking: false });
-        }
+        return;
       }
-    } finally {
-      // Always finalize the assistant message when stream ends completely (and not retrying)
+
+      console.error("Stream error:", err);
+      const canRetry = !isNonRetryableStatus(errorObj?.status) && retryCount < 3 && !this.abortController?.signal.aborted;
+      if (canRetry) {
+        console.warn("Reconnecting due to error...");
+        willRetry = true;
+        useChatStore.getState().setStreamingStatus("reconnecting");
+        await sleep(1000 * Math.pow(2, retryCount));
+        if (this.isStopped || this.abortController?.signal.aborted) {
+          willRetry = false;
+          return;
+        }
+        return await this.startStream(
+          userMessage,
+          chatClient,
+          retryCount + 1,
+          styleModifier,
+          polishEnglishOnly,
+          fileIds,
+          userLocation,
+          attachments
+        );
+      }
+
       const store = useChatStore.getState();
-      if (!store.error && store.streamingStatus !== "reconnecting" && !this.abortController?.signal.aborted) {
+      store.setError(errorObj?.message || "Stream connection failed.");
+      store.updateMessage(this.currentResponseId, { status: "failed", isThinking: false, statusText: null });
+      store.setGenerating(false);
+      store.setStreamingStatus("error");
+    } finally {
+      if (willRetry || this.isStopped) return;
+
+      // Always finalize the assistant message and reset isGenerating when stream ends completely.
+      const store = useChatStore.getState();
+      if (store.error) {
+        store.setGenerating(false);
+        return;
+      }
+
+      if (!this.abortController?.signal.aborted) {
         const msg = store.messages.find(m => m.id === this.currentResponseId);
         if (msg && (msg.status === "streaming" || msg.status === "pending")) {
-          store.updateMessage(this.currentResponseId, { status: "completed", isThinking: false });
+          store.updateMessage(this.currentResponseId, { status: "completed", isThinking: false, statusText: null });
         }
         store.setGenerating(false);
         store.setStreamingStatus("idle");
@@ -144,17 +295,41 @@ export class StreamManager {
     }
   }
 
-  private handleEvent(eventType: string, data: any) {
-    const store = useChatStore.getState();
+  private handleEvent(eventType: string, data: Record<string, unknown>) {
+    if (this.isStopped) return;
 
-    // 1. Ensure conversation ID sync
-    if (data.conversation_id && store.conversationId !== data.conversation_id) {
-      store.setConversationId(data.conversation_id);
-      this.conversationId = data.conversation_id;
+    const store = useChatStore.getState();
+    const messageExists = store.messages.some(m => m.id === this.currentResponseId);
+
+    // Prevent in-flight chunks from leaking if the user navigated to a different conversation.
+    if (this.conversationId !== null && store.conversationId !== this.conversationId) {
+      return;
+    }
+    if (!messageExists) {
+      return;
+    }
+
+    // 1. Ensure conversation ID sync (only for newly created conversations still active in this view)
+    const conversationId = typeof data.conversation_id === "string" ? data.conversation_id : undefined;
+    if (conversationId && store.conversationId !== conversationId) {
+      if (this.conversationId === null) {
+        store.setConversationId(conversationId);
+        this.conversationId = conversationId;
+      } else {
+        return;
+      }
     }
 
     // 2. ID Reconciliation
-    const backendMsgId = data.message_id || (data.payload && data.payload.message_id);
+    const nestedPayload = data.payload && typeof data.payload === "object"
+      ? (data.payload as Record<string, unknown>)
+      : undefined;
+    const backendMsgId =
+      typeof data.message_id === "string"
+        ? data.message_id
+        : typeof nestedPayload?.message_id === "string"
+          ? nestedPayload.message_id
+          : undefined;
     if (backendMsgId && this.currentResponseId !== backendMsgId) {
       // Update ID to canonical backend ID
       store.updateMessage(this.currentResponseId, { id: backendMsgId });

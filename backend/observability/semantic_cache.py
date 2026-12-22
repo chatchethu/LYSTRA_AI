@@ -28,3 +28,6 @@ class SemanticCache:
         key = self._generate_key(user_id, model_version, prompt, tool_state)
         await self.redis.setex(key, ttl, json.dumps(response))
 
+    async def aclose(self) -> None:
+        await self.redis.aclose()
+

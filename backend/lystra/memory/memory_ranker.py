@@ -13,13 +13,14 @@ class MemoryRanker:
     Phase 12: Ranked Memory Retrieval
     Scores retrieved memories against the current user request.
     """
-    def __init__(self, llm_gateway, model: str = "llama3.2:latest"):
+    def __init__(self, llm_gateway, model: str | None = None):
         self.llm = llm_gateway
-        self.model = model  # Fix: Model name configurable
+        self.model = model or get_settings().OLLAMA_CHAT_MODEL
 
     def apply_relevance_threshold(self, memories: List[MemoryObject], threshold: float = 0.5) -> List[MemoryObject]:
         # A lightweight heuristic filtering before heavy semantic scoring
-        valid = [m for m in memories if m.status in [MemoryStatus.ACTIVE, MemoryStatus.VALIDATED, MemoryStatus.UPDATED]]
+        valid_statuses = {"active", "validated", "updated"}
+        valid = [m for m in memories if getattr(m.status, "value", m.status) in valid_statuses]
         
         # Multiply importance by confidence to get a base weight
         return [m for m in valid if (m.importance * m.confidence) >= threshold]
@@ -36,6 +37,10 @@ class MemoryRanker:
         # If there are many, trim before LLM call to save tokens
         filtered.sort(key=lambda m: m.importance * m.confidence, reverse=True)
         filtered = filtered[:10]
+
+        # Fast-path: for small candidate sets, skip the extra LLM call to minimize turn latency
+        if len(filtered) <= 5:
+            return filtered
         
         # Mapping index to memory instead of full UUID (cheaper, more robust)
         idx_to_mem = {str(i): m for i, m in enumerate(filtered)}
@@ -111,9 +116,12 @@ Return ONLY a JSON array of these objects."""
                 # If it's just a single object returned instead of a list, wrap it in a list
                 if not found_list and "memory_id" in rankings:
                     rankings = [rankings]
+                elif not found_list:
+                    dict_items = [v for v in rankings.values() if isinstance(v, dict) and "memory_id" in v]
+                    rankings = dict_items
             
             if not isinstance(rankings, list):
-                raise ValueError(f"Expected list, got {type(rankings)}")
+                return filtered[:15]
             
             scored = []
             for rank in rankings:
@@ -132,7 +140,7 @@ Return ONLY a JSON array of these objects."""
             
             if not scored:
                 # Explicit fallback instead of returning [] silently
-                return filtered[:3]
+                return filtered[:15]
                 
             # Fix #4: Sort explicitly by effective_score before taking top 5
             scored.sort(key=lambda x: x[0], reverse=True)
@@ -140,7 +148,7 @@ Return ONLY a JSON array of these objects."""
             
         except asyncio.TimeoutError:
             logger.warning("memory_ranking_timeout")
-            return filtered[:3]
+            return filtered[:15]
         except Exception as e:
             logger.warning("memory_ranking_failed", error=str(e))
-            return filtered[:3]
+            return filtered[:15]

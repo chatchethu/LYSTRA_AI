@@ -8,6 +8,9 @@ Handles:
 from __future__ import annotations
 import io
 from typing import TYPE_CHECKING
+import structlog
+
+logger = structlog.get_logger(__name__)
 
 try:
     import pypdf
@@ -68,24 +71,23 @@ class PDFProcessor:
             if scanned_pages and self.llm:
                 try:
                     import fitz  # PyMuPDF — optional
-                    print("[LYSTRA] Rendering required pages via PyMuPDF")
-                    doc = fitz.open(stream=file_bytes, filetype="pdf")
-                    for page_num, _ in scanned_pages:
-                        print(f"[LYSTRA] Sending page {page_num} to {self.vision_model}")
-                        page = doc[page_num - 1]
-                        pix = page.get_pixmap(dpi=150)
-                        img_bytes = pix.tobytes("png")
-                        vision_text = await self._ocr_image(img_bytes)
-                        if vision_text:
-                            print(f"[LYSTRA] Vision analysis for page {page_num}: SUCCESS")
-                            chunks.append(FileChunk(
-                                chunk_type="text",
-                                content=f"[OCR] {vision_text}",
-                                page=page_num
-                            ))
-                        else:
-                            print(f"[LYSTRA] Vision analysis for page {page_num}: FAILED")
-                    doc.close()
+                    logger.info("pdf_pymupdf_render_start", file_id=file_id, pages=len(scanned_pages))
+                    with fitz.open(stream=file_bytes, filetype="pdf") as doc:
+                        for page_num, _ in scanned_pages:
+                            logger.info("pdf_vision_ocr_page", file_id=file_id, page=page_num, model=self.vision_model)
+                            page = doc[page_num - 1]
+                            pix = page.get_pixmap(dpi=150)
+                            img_bytes = pix.tobytes("png")
+                            vision_text = await self._ocr_image(img_bytes)
+                            if vision_text:
+                                logger.info("pdf_vision_ocr_success", file_id=file_id, page=page_num)
+                                chunks.append(FileChunk(
+                                    chunk_type="text",
+                                    content=f"[OCR] {vision_text}",
+                                    page=page_num
+                                ))
+                            else:
+                                logger.warning("pdf_vision_ocr_empty", file_id=file_id, page=page_num)
                 except ImportError:
                     # PyMuPDF not available — skip scanned pages gracefully
                     for page_num, _ in scanned_pages:

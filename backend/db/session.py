@@ -1,4 +1,6 @@
-from typing import AsyncGenerator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import AsyncGenerator, Iterator, Optional
 import structlog
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
 from sqlalchemy import text
@@ -23,6 +25,25 @@ engine = create_async_engine(
 AsyncSessionLocal = async_sessionmaker(
     engine, class_=AsyncSession, expire_on_commit=False
 )
+
+_session_factory_override: ContextVar[Optional[async_sessionmaker[AsyncSession]]] = ContextVar(
+    "_session_factory_override", default=None
+)
+
+
+def get_session_factory() -> async_sessionmaker[AsyncSession]:
+    """Return the active loop-local session factory override, or the shared AsyncSessionLocal."""
+    return _session_factory_override.get() or AsyncSessionLocal
+
+
+@contextmanager
+def use_session_factory(factory: async_sessionmaker[AsyncSession]) -> Iterator[None]:
+    """Temporarily override the session factory for the current async execution context."""
+    token = _session_factory_override.set(factory)
+    try:
+        yield
+    finally:
+        _session_factory_override.reset(token)
 
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:

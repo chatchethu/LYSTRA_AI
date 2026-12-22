@@ -1,3 +1,4 @@
+import re
 from typing import List
 from .schemas import MemoryObject
 from .memory_ranker import MemoryRanker
@@ -5,6 +6,20 @@ from .memory_ranker import MemoryRanker
 import structlog
 
 logger = structlog.get_logger(__name__)
+
+_RECALL_SELF_PATTERNS = (
+    re.compile(r"\bwhat\s+(?:all\s+)?(?:do|can)\s+you\s+(?:remember|recall|know)\b"),
+    re.compile(r"\bwhat\s+you\s+(?:remember|recall|know)\s+about\s+me\b"),
+    re.compile(r"\b(?:do|can)\s+you\s+(?:remember|recall)\s+(?:me|my\b|what\b|where\b|who\b|anything\b)"),
+    re.compile(r"\bwhat\s+(?:did|have)\s+i\s+(?:tell|told)\s+you\b"),
+    re.compile(r"\bwho\s+am\s+i\b"),
+    re.compile(r"\b(?:what(?:'s|\s+is)|show(?:\s+me)?|tell\s+me)\s+my\s+profile\b"),
+    re.compile(r"\bhow\s+well\s+do\s+you\s+know\s+me\b"),
+    re.compile(r"\btell\s+me\s+(?:what\s+you\s+know\s+)?about\s+(?:me|myself)\b"),
+    re.compile(r"\bwhat\s+do\s+you\s+have\s+on\s+me\b"),
+    re.compile(r"\b(?:list|show(?:\s+me)?|what\s+are)\s+my\s+memories\b"),
+)
+
 
 class MemoryRetriever:
     """
@@ -15,70 +30,96 @@ class MemoryRetriever:
         self.ranker = MemoryRanker(llm_gateway)
         self.storage = storage_backend
 
-    async def _decide_memory_required(self, request: str, understanding=None) -> bool:
-        """Phase 14: Memory Usage Decision
-        Lystra must make a decision: memory_required = true/false
-        If false: do not inject unnecessary personal information.
-        If true: retrieve only the minimum necessary memory. This prevents over-personalization.
-        """
-        if understanding:
-            # If semantic analyzer says this is just a generic greeting or very low context dependency
-            # we explicitly skip memory to prevent over-personalization
-            primary_intent = getattr(understanding.intent, "primary", "")
-            if hasattr(primary_intent, "value"):
-                primary_intent = primary_intent.value
-            if primary_intent == "conversation" and understanding.context_dependency < 0.2:
-                # Still check if they are asking something personal implicitly
-                request_lower = request.lower()
-                if "my" not in request_lower and "i " not in request_lower and "me " not in request_lower:
-                    return False
+    def _is_recall_self_query(self, request: str) -> bool:
+        lower = (request or "").strip().lower()
+        if not lower:
+            return False
+        return any(pattern.search(lower) for pattern in _RECALL_SELF_PATTERNS)
 
-        request_lower = request.lower()
-        if request_lower in ["hi", "hello", "hey"]:
+    async def _decide_memory_required(self, request: str, understanding=None) -> bool:
+        """
+        Decide whether to retrieve personal memory using semantic intent (no hardcoded word lists
+        or word-count cutoffs). Non-greeting queries are embedded via nomic-embed-text and filtered
+        naturally by cosine similarity threshold (>= 0.55).
+        """
+        cleaned = (request or "").strip()
+        if not cleaned:
             return False
-            
-        words = request_lower.split()
-        if len(words) < 2:
-            return False
-            
+
+        if self._is_recall_self_query(cleaned):
+            return True
+
+        if understanding is not None:
+            intent_obj = getattr(understanding, "intent", None)
+            sec = str(getattr(intent_obj, "secondary", "") or "").lower()
+            if sec in {"greeting", "farewell", "acknowledgment"}:
+                return False
+
         return True
 
     async def retrieve_useful_context(self, user_id: str, current_request: str, understanding=None) -> List[MemoryObject]:
         """
-        Retrieves, ranks, and filters memories so we only inject USEFUL context,
-        not irrelevant facts like favorite food when asking a coding question.
+        Fetch all stored facts on broad self-queries; otherwise embed the query via
+        nomic-embed-text, keep only facts with cosine similarity >= 0.55, and rank with MemoryRanker.
         """
-        # Phase 14: Memory Usage Decision
         memory_required = await self._decide_memory_required(current_request, understanding)
         if not memory_required:
             return []
 
-        # RAG Vector Search Pipeline
-        try:
-            query_embedding = await self.llm.embed(current_request)
-            # Fetch top 20 most semantically similar memories
-            raw_memories = await self.storage.search_by_embedding(user_id, query_embedding, limit=20)
-            
-            # Fallback to fetching all active if vector search yields nothing 
-            # (e.g. for legacy memories without embeddings yet)
-            if not raw_memories:
-                raw_memories = await self.storage.fetch_active_memories(user_id)
-        except Exception as e:
-            logger.warning("rag_search_failed_falling_back", error=str(e))
-            raw_memories = await self.storage.fetch_active_memories(user_id)
-            
-        if not raw_memories:
-            return []
-            
-        # 2. Rank against current request (Phase 13 applied inside rank_for_context)
-        ranked_memories = await self.ranker.rank_for_context(current_request, raw_memories)
-        
-        # 3. Update last_used_at for lifecycle tracking (Phase 8)
-        # Fix #4: Batch the last_used_at updates instead of looping and calling update_memory.
-        if ranked_memories:
-            # Gather memory IDs and call touch_last_used on the storage backend
-            memory_ids = [m.id for m in ranked_memories if m.id]
+        limit = 6
+        if self._is_recall_self_query(current_request):
+            active_memories = await self.storage.fetch_active_memories(user_id)
+            if not active_memories:
+                return []
+            selected = sorted(active_memories, key=lambda m: (m.importance * m.confidence), reverse=True)[:15]
+        else:
+            if hasattr(self.storage, "has_active_memories"):
+                if not await self.storage.has_active_memories(user_id):
+                    return []
+            else:
+                active_memories = await self.storage.fetch_active_memories(user_id)
+                if not active_memories:
+                    return []
+            try:
+                query_embedding = await self.llm.embed(current_request)
+                semantic_hits = await self.storage.search_by_embedding(
+                    user_id, query_embedding, limit=limit, threshold=0.55
+                )
+            except Exception as e:
+                logger.warning("rag_search_failed", error=str(e))
+                semantic_hits = []
+
+            # Always include core high-importance profile facts (max 6) so short or
+            # ambiguous prompts (e.g., "draft an SOP", "write an email") still see
+            # the user's background, goals, and context even if embedding similarity is low.
+            selected = list(semantic_hits)
+            seen_ids = {m.id for m in selected if m.id}
+            try:
+                if hasattr(self.storage, "fetch_core_memories"):
+                    core_facts = await self.storage.fetch_core_memories(user_id, min_importance=0.75, limit=6)
+                else:
+                    active_all = await self.storage.fetch_active_memories(user_id)
+                    core_facts = sorted(
+                        (m for m in active_all if (m.importance or 0.0) >= 0.75),
+                        key=lambda m: ((m.importance or 0.0) * (m.confidence or 0.0)),
+                        reverse=True,
+                    )[:6]
+                for mem in core_facts:
+                    if mem.id and mem.id not in seen_ids:
+                        seen_ids.add(mem.id)
+                        selected.append(mem)
+            except Exception as e:
+                logger.warning("core_memory_fetch_failed", error=str(e))
+
+        if selected:
+            selected = await self.ranker.rank_for_context(current_request, selected)
+
+        if selected:
+            memory_ids = [m.id for m in selected if m.id]
             if memory_ids:
-                await self.storage.touch_last_used(memory_ids)
-            
-        return ranked_memories
+                try:
+                    await self.storage.touch_last_used(memory_ids)
+                except Exception as e:
+                    logger.warning("memory_touch_last_used_failed", error=str(e), user_id=user_id)
+
+        return selected

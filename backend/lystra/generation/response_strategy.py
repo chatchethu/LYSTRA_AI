@@ -48,8 +48,8 @@ class ResponseStrategy(BaseModel):
 def get_default_strategy() -> ResponseStrategy:
     return ResponseStrategy(
         depth=DepthLevel.STANDARD,
-        tone=ToneType.NEUTRAL,
-        structure=["paragraphs"],
+        tone=ToneType.PROFESSIONAL,
+        structure=["headers", "bullet_points"],
         emoji_strategy=EmojiStrategy(
             use=False,
             purpose=EmojiPurpose.NONE,
@@ -84,12 +84,10 @@ class StrategyEngine:
         if getattr(understanding, "is_fallback", False):
             return get_default_strategy()
 
-        # ── Initial defaults
+        # ── Initial defaults (contextual, restrained emojis allowed unless sad/frustrated/high-sensitivity)
         depth: DepthLevel = DepthLevel.STANDARD
-        tone: ToneType = ToneType.NEUTRAL
-        # Default: prose paragraphs for conversational responses.
-        # Informational/technical intents override this to structured format below.
-        structure: List[str] = ["paragraphs"]
+        tone: ToneType = ToneType.PROFESSIONAL
+        structure: List[str] = ["headers", "bullet_points"]
         emoji_use: bool = True
         emoji_purpose: EmojiPurpose = EmojiPurpose.ACKNOWLEDGMENT
         emoji_intensity: EmojiIntensity = EmojiIntensity.LOW
@@ -102,11 +100,10 @@ class StrategyEngine:
         if intent in CASUAL_INTENTS:
             depth = DepthLevel.CONCISE
             tone = ToneType.WARM
-            structure = ["paragraphs"]  # conversational → prose
-            # Casual conversations warrant warmer emoji presence
+            structure = ["paragraphs"]  # conversational greeting/small talk → concise prose
             emoji_use = True
             emoji_purpose = EmojiPurpose.ACKNOWLEDGMENT
-            emoji_intensity = EmojiIntensity.MEDIUM
+            emoji_intensity = EmojiIntensity.LOW
 
         elif intent in PERSONAL_INTENTS:
             depth = DepthLevel.STANDARD
@@ -115,9 +112,9 @@ class StrategyEngine:
 
         elif intent == "information":
             depth = DepthLevel.STANDARD
-            tone = ToneType.NEUTRAL
-            # Multi-part informational answer → structured for scannability
-            structure = ["headers", "bullet_points"]
+            tone = ToneType.PROFESSIONAL
+            # Multi-part informational answer → structured for scannability (tables when data is structured)
+            structure = ["headers", "bullet_points", "table"]
 
         elif intent == "explanation":
             depth = DepthLevel.STANDARD
@@ -128,21 +125,21 @@ class StrategyEngine:
         elif intent == "comparison":
             depth = DepthLevel.STANDARD
             tone = ToneType.NEUTRAL
-            # Comparisons are inherently list-like
-            structure = ["bullet_points"]
+            # Comparisons shine as a Markdown table followed by a concise takeaway
+            structure = ["table", "bullet_points"]
 
         elif intent == "problem_solving":
             depth = DepthLevel.COMPREHENSIVE
             tone = ToneType.FOCUSED
-            emoji_use = False
+            emoji_use = True
             # Step-by-step problem solving → numbered/bulleted structure
             structure = ["headers", "bullet_points"]
 
         elif intent == "creation":
             depth = DepthLevel.COMPREHENSIVE
             tone = ToneType.NEUTRAL
-            emoji_use = False
-            structure = ["paragraphs"]  # creative output is prose
+            emoji_use = True
+            structure = ["paragraphs"]  # standalone deliverables use <canvas> with cohesive prose
 
         elif intent == "transformation":
             depth = DepthLevel.STANDARD
@@ -153,14 +150,14 @@ class StrategyEngine:
         elif intent == "planning":
             depth = DepthLevel.COMPREHENSIVE
             tone = ToneType.FOCUSED
-            emoji_use = False
-            # Plans are always structured with phases/steps
-            structure = ["headers", "bullet_points"]
+            emoji_use = True
+            # Plans benefit from phases, bullets, and schedule/roadmap tables
+            structure = ["headers", "table", "bullet_points"]
 
         elif intent == "decision_support":
             depth = DepthLevel.STANDARD
             tone = ToneType.NEUTRAL
-            structure = ["bullet_points"]  # options/trade-offs as bullets
+            structure = ["table", "bullet_points"]  # options/trade-offs table + concise recommendation
 
         elif intent == "task_tool_request":
             depth = DepthLevel.CONCISE

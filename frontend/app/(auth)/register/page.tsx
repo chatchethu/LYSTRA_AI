@@ -4,18 +4,41 @@ import { useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Brain, ArrowRight, Mail, Lock, User } from "lucide-react";
-import clsx from "clsx";
+import { authClient } from "@/lib/api/auth";
+import { useAuth } from "@/components/auth/AuthProvider";
 
 export default function RegisterPage() {
   const router = useRouter();
+  const { login } = useAuth();
+  const [username, setUsername] = useState("");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setError(null);
+    if (password.length < 8) {
+      setError("Password must be at least 8 characters long.");
+      return;
+    }
     setLoading(true);
-    setTimeout(() => {
+    try {
+      await authClient.register({ username: username.trim(), email: email.trim(), password });
+      const formData = new URLSearchParams();
+      formData.append("username", email.trim());
+      formData.append("password", password);
+      const data = await authClient.login(formData);
+      if (data?.user) {
+        login(data.user);
+      }
       router.push("/chat");
-    }, 1000);
+    } catch (err: unknown) {
+      setError(err instanceof Error && err.message ? err.message : "Could not create your account. Please try again.");
+    } finally {
+      setLoading(false);
+    }
   };
 
   return (
@@ -37,9 +60,15 @@ export default function RegisterPage() {
             <p className="text-text-muted text-sm text-center">Join your Personal AI workspace</p>
           </div>
 
+          {error && (
+            <div role="alert" className="mb-4 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">
+              {error}
+            </div>
+          )}
+
           <form onSubmit={handleSubmit} className="space-y-4">
             <div className="space-y-1">
-              <label className="text-xs font-medium text-text-secondary ml-1">Full Name</label>
+              <label htmlFor="register-username" className="text-xs font-medium text-text-secondary ml-1">Username</label>
               <div className="relative group">
                 <div className="absolute -inset-0.5 bg-gradient-to-r from-primary to-accent rounded-lg blur opacity-0 group-focus-within:opacity-30 transition duration-500"></div>
                 <div className="relative flex items-center bg-black/40 border border-white/10 rounded-lg overflow-hidden">
@@ -47,17 +76,20 @@ export default function RegisterPage() {
                     <User className="w-4 h-4" />
                   </div>
                   <input 
+                    id="register-username"
                     type="text" 
                     required
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
                     className="w-full bg-transparent px-3 py-2.5 text-sm focus:outline-none text-white placeholder:text-text-muted/50"
-                    placeholder="John Doe"
+                    placeholder="johndoe"
                   />
                 </div>
               </div>
             </div>
 
             <div className="space-y-1">
-              <label className="text-xs font-medium text-text-secondary ml-1">Email</label>
+              <label htmlFor="register-email" className="text-xs font-medium text-text-secondary ml-1">Email</label>
               <div className="relative group">
                 <div className="absolute -inset-0.5 bg-gradient-to-r from-primary to-accent rounded-lg blur opacity-0 group-focus-within:opacity-30 transition duration-500"></div>
                 <div className="relative flex items-center bg-black/40 border border-white/10 rounded-lg overflow-hidden">
@@ -65,8 +97,11 @@ export default function RegisterPage() {
                     <Mail className="w-4 h-4" />
                   </div>
                   <input 
+                    id="register-email"
                     type="email" 
                     required
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
                     className="w-full bg-transparent px-3 py-2.5 text-sm focus:outline-none text-white placeholder:text-text-muted/50"
                     placeholder="you@example.com"
                   />
@@ -75,7 +110,7 @@ export default function RegisterPage() {
             </div>
 
             <div className="space-y-1">
-              <label className="text-xs font-medium text-text-secondary ml-1">Password</label>
+              <label htmlFor="register-password" className="text-xs font-medium text-text-secondary ml-1">Password</label>
               <div className="relative group">
                 <div className="absolute -inset-0.5 bg-gradient-to-r from-primary to-accent rounded-lg blur opacity-0 group-focus-within:opacity-30 transition duration-500"></div>
                 <div className="relative flex items-center bg-black/40 border border-white/10 rounded-lg overflow-hidden">
@@ -83,8 +118,13 @@ export default function RegisterPage() {
                     <Lock className="w-4 h-4" />
                   </div>
                   <input 
+                    id="register-password"
                     type="password" 
                     required
+                    minLength={8}
+                    maxLength={72}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
                     className="w-full bg-transparent px-3 py-2.5 text-sm focus:outline-none text-white placeholder:text-text-muted/50"
                     placeholder="••••••••"
                   />

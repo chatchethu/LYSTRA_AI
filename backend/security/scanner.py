@@ -8,10 +8,15 @@ class SecretScanner:
     
     PATTERNS = {
         "JWT": re.compile(r"ey[a-zA-Z0-9_-]{10,}\.ey[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}"),
-        # Basic OpenAI Key
-        "OPENAI_KEY": re.compile(r"sk-[a-zA-Z0-9]{32,}"),
-        # Basic DB URL with credentials
-        "DB_URL": re.compile(r"(postgres|postgresql|mysql|redis)://[a-zA-Z0-9_-]+:[^@\s]+@[a-zA-Z0-9.-]+(:\d+)?")
+        "OPENAI_KEY": re.compile(r"sk-[a-zA-Z0-9_-]{24,}"),
+        "AWS_ACCESS_KEY": re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+        "GITHUB_TOKEN": re.compile(r"\b(?:ghp_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})\b"),
+        "PEM_PRIVATE_KEY": re.compile(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+        ),
+        "DB_URL": re.compile(
+            r"(?:postgres|postgresql|mysql|redis|rediss|mongodb|mongodb\+srv)://[^:\s/@]+:[^@\s]+@[^\s/]+"
+        ),
     }
 
     @classmethod

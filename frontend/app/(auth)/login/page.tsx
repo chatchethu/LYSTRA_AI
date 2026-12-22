@@ -5,8 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Brain, ArrowRight, Mail, Lock, AlertCircle } from "lucide-react";
 import { useAuth } from "@/components/auth/AuthProvider";
-
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+import { authClient } from "@/lib/api/auth";
 
 export default function LoginPage() {
   const router = useRouter();
@@ -25,23 +24,11 @@ export default function LoginPage() {
       formData.append("username", email);
       formData.append("password", password);
 
-      const res = await fetch(`${API_BASE}/api/v1/auth/login`, {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: formData.toString(),
-        credentials: "include",
-      });
-
-      if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        throw new Error(data.detail || "Incorrect email or password");
-      }
-
-      const data = await res.json();
+      const data = await authClient.login(formData);
       login(data.user);
       router.push("/chat");
-    } catch (err: any) {
-      setError(err.message || "Login failed. Please try again.");
+    } catch (err: unknown) {
+      setError(err instanceof Error && err.message ? err.message : "Incorrect email or password");
     } finally {
       setLoading(false);
     }

@@ -10,7 +10,7 @@ test.describe('LYSTRA Streaming Resilience', () => {
       route.fulfill({
         status: 200,
         headers: { 'Content-Type': 'text/event-stream' },
-        body: stream as any
+        body: stream as unknown as Buffer
       });
 
       // Send start event
@@ -47,7 +47,7 @@ test.describe('LYSTRA Streaming Resilience', () => {
       route.fulfill({
         status: 200,
         headers: { 'Content-Type': 'text/event-stream' },
-        body: stream as any
+        body: stream as unknown as Buffer
       });
 
       stream.push('data: {"event":"run.started","payload":{}}\n\n');
@@ -79,7 +79,7 @@ test.describe('LYSTRA Streaming Resilience', () => {
       route.fulfill({
         status: 200,
         headers: { 'Content-Type': 'text/event-stream' },
-        body: stream as any
+        body: stream as unknown as Buffer
       });
 
       stream.push('data: {"event":"run.started","payload":{}}\n\n');
@@ -105,7 +105,7 @@ test.describe('LYSTRA Streaming Resilience', () => {
       route.fulfill({
         status: 200,
         headers: { 'Content-Type': 'text/event-stream' },
-        body: stream as any
+        body: stream as unknown as Buffer
       });
 
       stream.push('data: {"event":"run.started","payload":{}}\n\n');

@@ -16,12 +16,9 @@ class RoutingDecision(BaseModel):
 # Default capabilities mapping. In a dynamic system, this would be injected via config.
 # Fix #6: Avoid hardcoded vendor name string-sniffing by relying on capability flags.
 DEFAULT_CAPABILITY_MAP = {
-    "llama3.2:latest": {"vision": False, "tools": True, "role": "general"},
-    "qwen2.5-coder:32b": {"vision": False, "tools": True, "role": "coder"},
-    "qwen2.5-coder": {"vision": False, "tools": True, "role": "coder"},
-    "llava:latest": {"vision": True, "tools": False, "role": "vision"},
+    "qwen3:4b": {"vision": False, "tools": True, "role": "general"},
     # Generic fallback
-    "default": {"vision": False, "tools": True, "role": "general"}
+    "default": {"vision": False, "tools": False, "role": "general"}
 }
 
 class ModelRouter:

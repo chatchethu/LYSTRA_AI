@@ -74,8 +74,17 @@ async def get_permissions(current_user: User = Depends(get_current_user), db: As
     return {"permissions": {p.tool_name: p.permission_level for p in perms if p.is_allowed}}
 
 @router.post("/permissions/{tool_name}")
-async def grant_permission(tool_name: str, level: str, risk_level: str = "low", current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
-    await permission_manager.grant_permission(db, current_user.id, tool_name, level, risk_level)
+async def grant_permission(tool_name: str, level: str = "one_time", current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    tool = registry.get_tool(tool_name)
+    if not tool:
+        raise HTTPException(status_code=404, detail="Tool not found")
+    # Derive authoritative risk level from the registered tool manifest (never trust client input)
+    auth_risk = getattr(tool.risk_level, "value", str(tool.risk_level)).lower()
+    if auth_risk in {"high", "critical"} and not getattr(current_user, "is_superuser", False):
+        raise HTTPException(status_code=403, detail="High-risk tool permissions require admin approval workflow.")
+    if level not in {"one_time", "session", "always"}:
+        raise HTTPException(status_code=400, detail="Invalid permission level.")
+    await permission_manager.grant_permission(db, current_user.id, tool.name, level, auth_risk)
     return {"status": "success"}
 
 @router.delete("/permissions/{tool_name}")
@@ -84,15 +93,29 @@ async def revoke_permission(tool_name: str, current_user: User = Depends(get_cur
     return {"status": "success"}
 
 @router.get("/approvals/pending")
-async def get_pending_approvals(current_user: User = Depends(get_current_user)):
-    return await permission_manager.get_pending_approvals(current_user.id)
+async def get_pending_approvals(current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    return await permission_manager.get_pending_approvals(db, current_user.id)
 
 @router.post("/approvals/{approval_id}/approve")
-async def approve_request(approval_id: UUID, current_user: User = Depends(get_current_user)):
-    await permission_manager.approve(approval_id, current_user.id)
+async def approve_request(approval_id: UUID, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    try:
+        await permission_manager.approve(db, approval_id, current_user.id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     return {"status": "approved"}
 
 @router.post("/approvals/{approval_id}/deny")
-async def deny_request(approval_id: UUID, reason: str, current_user: User = Depends(get_current_user)):
-    await permission_manager.deny(approval_id, current_user.id, reason)
+async def deny_request(approval_id: UUID, reason: str, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    try:
+        await permission_manager.deny(db, approval_id, current_user.id, reason)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     return {"status": "denied"}

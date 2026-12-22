@@ -56,14 +56,14 @@ export interface ToolBlock {
   type: "tool";
   name?: string;
   status?: string;
-  input?: any;
-  output?: any;
+  input?: unknown;
+  output?: unknown;
   error?: string;
 }
 
 export interface GenericBlock {
   type: string;
-  data?: any;
-  metadata?: any;
-  [key: string]: any;
+  data?: unknown;
+  metadata?: Record<string, unknown>;
+  [key: string]: unknown;
 }

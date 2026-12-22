@@ -1,7 +1,8 @@
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from pydantic import BaseModel
 from typing import List, Literal, Optional
 
@@ -11,8 +12,14 @@ os.makedirs(os.path.dirname(TELEMETRY_LOG_FILE), exist_ok=True)
 
 telemetry_logger = logging.getLogger("offline_telemetry")
 telemetry_logger.setLevel(logging.INFO)
-fh = logging.FileHandler(TELEMETRY_LOG_FILE)
-telemetry_logger.addHandler(fh)
+if not telemetry_logger.handlers:
+    fh = RotatingFileHandler(
+        TELEMETRY_LOG_FILE,
+        maxBytes=5 * 1024 * 1024,
+        backupCount=3,
+        encoding="utf-8",
+    )
+    telemetry_logger.addHandler(fh)
 
 class FeedbackEvent(BaseModel):
     timestamp: str
@@ -65,9 +72,9 @@ Return JSON: {{"classification": "<category>"}}
                 classification = data.get("classification", "unknown")
                 
                 event = FeedbackEvent(
-                    timestamp=datetime.utcnow().isoformat(),
+                    timestamp=datetime.now(timezone.utc).isoformat(),
                     user_id=user_id,
-                    feedback_text=feedback,
+                    feedback_text=feedback[:2000],
                     classification=classification,
                     source=source
                 )

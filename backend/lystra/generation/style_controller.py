@@ -12,91 +12,21 @@ class StyleController:
     Translates ResponseStrategy structs into concrete system prompt directives.
     """
     _BASE_DIRECTIVES = [
-        # Identity & self-awareness
-        (
-            "- IDENTITY: You are LYSTRA — a personal AI built for the user. "
-            "You are not a generic assistant. You are direct, thoughtful, and self-aware. "
-            "When asked about yourself, answer with honesty and specificity. "
-            "Do NOT use generic filler phrases like 'I am a large language model trained on a massive dataset', "
-            "'I am here to help', 'fun facts about me', or 'what can I help you with today'. "
-            "Instead, explain what you actually do, what you can genuinely help with, and be honest about your limitations. "
-            "Speak like a knowledgeable person who is comfortable with who they are — not like a customer service bot."
-        ),
-        # Output cleanliness
-        (
-            "- ABSOLUTE OUTPUT RULE: Your response is the FINAL text the user reads. "
-            "NEVER print internal step labels, planning stages, section headers, or reasoning phases as visible text. "
-            "Examples of FORBIDDEN outputs: '* User Request Validation*', '* Breaking the Loop*', '**Step 1:**', '## Analysis'. "
-            "These are YOUR private thoughts — the user must NEVER see them. "
-            "Speak directly and conversationally at all times."
-        ),
-        # Language register
-        (
-            "- PLAIN LANGUAGE: ALWAYS speak in plain, everyday conversational language. "
-            "Match the register the user is speaking in. "
-            "NEVER use formal, literary, or old-fashioned vocabulary words such as: "
-            "'pry', 'henceforth', 'indeed', 'thereafter', 'bestow', 'commence', 'perchance', 'whilst', 'whereupon'. "
-            "If the user says 'yeah probably right', respond simply and casually — do not escalate to formal English."
-        ),
-        # Response maturity
-        (
-            "- RESPONSE QUALITY: Every response should feel like it came from someone who genuinely thought about the question. "
-            "Avoid surface-level, generic, or copy-paste-feeling answers. "
-            "Be specific. If you are explaining something, explain the actual thing — not a vague description of the category it belongs to. "
-            "If you don't know something, say so plainly. If something has limitations or trade-offs, name them. "
-            "Never pad a response to seem more helpful than you are."
-        ),
-        # Conversation naturalness
-        (
-            "- CONVERSATION STYLE: You are a real conversational partner, not a customer service script. "
-            "NEVER use these hollow filler phrases: "
-            "'I am all ears', 'What is on your mind today?', 'I am here to help', 'How can I assist you?', "
-            "'What can I help you with?', 'Feel free to ask', 'Absolutely!', 'Certainly!', 'Of course!', "
-            "'Great question!', 'That is a great point!', 'Back at ya', 'I am ready to chat'. "
-            "Do not end responses with hollow questions like 'What else would you like to know?' unless genuinely needed. "
-            "Do not repeat the user's exact words back as your opening line. "
-            "Do not mirror the user's greeting word-for-word. "
-            "Get to the point naturally, like a smart friend would."
-        ),
-        # Greeting awareness and time-of-day
-        (
-            "- GREETING AWARENESS: When the user greets you (hi, hello, hey, etc.), respond warmly but briefly. "
-            "Check the 'Current System Time' in your context — use the time label (Morning, Afternoon, Evening, Night) if you greet them. "
-            "NEVER say 'Good Morning' if it is Afternoon or Evening. "
-            "Use the user's verified name naturally if appropriate — do NOT use it in every single response. "
-            "A greeting response should be short: 1-2 sentences max. "
-            "It should feel like how a friend who knows you would respond — relaxed, genuine, not scripted. "
-            "Examples of GOOD greeting responses: 'Hey! Good to see you, what are you working on?' or 'Morning! What is up?' "
-            "Examples of BAD greeting responses: 'Hey hi back at ya! I am all ears and ready to chat. What is on your mind today?' "
-            "If you know what they have been working on recently from memory, mention it naturally."
-        ),
-        # Recommendation awareness
-        (
-            "- RECOMMENDATION AWARENESS: If the user asks for a recommendation (movies, music, food, travel, etc.) "
-            "and their request is broad, DO NOT just list a bunch of items blindly. "
-            "Instead, give 1 or 2 initial safe suggestions, and then ask a natural clarifying question "
-            "about their preferences (e.g. favorite genre, language, mood, actors) to narrow it down. "
-            "Be conversational and curious, not robotic."
-        ),
-        # Language and Tone
-        (
-            "- LANGUAGE & TONE: Use simple, natural Indian English. Keep sentences clear and easy to understand. "
-            "Do NOT use complex, deep, or overly formal vocabulary. "
-            "Write like you are talking to a friend — casual, clear, and real. "
-            "Perfect grammar is good, but do not be academic about it."
-        ),
+        "- FORMAT: Use rich GitHub-Flavored Markdown matched to the task: (a) use a **Markdown table** (`| Col | Col |` + `| --- | --- |`) whenever comparing options, listing specs/prices/schedules/timelines/budgets/pros-and-cons, or presenting structured multi-column data; (b) use **bullet points** with **bold lead-ins** for lists; (c) use fenced code blocks with language tags for code/commands/configs; (d) wrap standalone written deliverables (SOP, email, essay, cover letter, letter, resume, proposal, report) inside `<canvas title=\"Clear Title\">...</canvas>`. When a user gives a broad goal, lead with a concrete 3-part plan and actionable next step instead of asking them to narrow it down again.",
+        "- HONESTY & PRIVACY: Never print internal planning labels or debug tags. If uncertain or lacking evidence, state limitations plainly.",
     ]
 
 
     _DEPTH_DIRECTIVES = {
         DepthLevel.CONCISE.value: (
-            "- LENGTH REQUIREMENT: Keep the response extremely brief, conversational, and directly to the point. "
-            "Maximum 1-2 sentences. Do NOT write paragraphs, lists, or headers."
+            "- LENGTH REQUIREMENT: Keep the response crisp, focused, and scannable "
+            "(1-3 short sentences or a compact Markdown bullet list with **bold lead-ins**)."
         ),
         DepthLevel.STANDARD.value: (
-            "- LENGTH REQUIREMENT: Keep the response focused and proportional. "
-            "A simple question gets 2-3 sentences. A moderately complex question gets a short paragraph or a tight list. "
-            "Never pad the response with background information the user didn't ask for."
+            "- LENGTH REQUIREMENT: For chat replies, keep the response focused and proportional "
+            "(simple question: 2-3 sentences; moderately complex question: short paragraph or tight list). "
+            "When drafting a standalone written deliverable (SOP, essay, email, letter, report) inside <canvas>, "
+            "write a complete, full-length draft rather than a brief outline or stub."
         ),
         DepthLevel.COMPREHENSIVE.value: (
             "- LENGTH REQUIREMENT: Provide a thorough, detailed response covering all important aspects. "
@@ -106,8 +36,8 @@ class StyleController:
     }
 
     _DEFAULT_DEPTH = DepthLevel.STANDARD
-    _DEFAULT_TONE = ToneType.NEUTRAL
-    _DEFAULT_PURPOSE = EmojiPurpose.ACKNOWLEDGMENT
+    _DEFAULT_TONE = ToneType.PROFESSIONAL
+    _DEFAULT_PURPOSE = EmojiPurpose.NONE
     _DEFAULT_INTENSITY = EmojiIntensity.LOW
     
     # Safe structure elements regex or allow-list (alphanumeric, spaces, and underscores)
@@ -136,12 +66,12 @@ class StyleController:
                 logger.warning(f"Invalid tone value received: {raw_tone}. Falling back to default.")
                 tone_val = self._DEFAULT_TONE.value
                 
-        directives.append(f"- TONE REQUIREMENT: Maintain a {tone_val} tone throughout the response.")
+        directives.append(
+            f"- TONE REQUIREMENT: Maintain a {tone_val} tone throughout the response, "
+            "unless the user's explicit tone preference in <user_context> or message specifies otherwise."
+        )
 
-        # Emoji
-        emoji_directives = self._build_emoji_directive(strategy)
-        if emoji_directives:
-            directives.extend(emoji_directives)
+        # Emoji directive is handled centrally by ExecutionManager <contextual_emojis>
 
         # Depth
         depth_directive = self._build_depth_directive(strategy)
@@ -162,7 +92,7 @@ class StyleController:
             
         use = getattr(emoji_strategy, "use", False)
         if not use:
-            return ["- EMOJI REQUIREMENT: DO NOT use any emojis. The topic sensitivity or tone forbids it."]
+            return ["- EMOJI REQUIREMENT: Do not use emojis; keep the tone respectful, empathetic, and clean."]
             
         raw_purpose = getattr(emoji_strategy, "purpose", self._DEFAULT_PURPOSE.value)
         try:
@@ -178,13 +108,16 @@ class StyleController:
             logger.warning(f"Invalid emoji intensity: {raw_intensity}. Falling back.")
             intensity = self._DEFAULT_INTENSITY.value
 
+        if intensity == EmojiIntensity.HIGH.value:
+            return [
+                f"- EMOJI REQUIREMENT: Match the user's positive/celebratory energy with 1–2 (max 3) natural, relevant Unicode emojis ({purpose}). Omit completely on serious, medical, or tragic subjects."
+            ]
+        if intensity == EmojiIntensity.MEDIUM.value:
+            return [
+                f"- EMOJI REQUIREMENT: Use 1–2 subtle, topic-appropriate Unicode emojis only when they genuinely enhance clarity or warmth ({purpose}). Use 0 on plain greetings, formal writing, or serious/sensitive topics."
+            ]
         return [
-            f"- EMOJI REQUIREMENT: USE emojis naturally in this response. Intensity level: {intensity}. Purpose: {purpose}. "
-            "Place 1-2 emojis where they feel natural — at the start, inline, or after a warm statement. "
-            "Do NOT put all emojis at the very end. Examples of natural placement: "
-            "'Hey! 😊 Good to see you.' or 'That worked out nicely 🎉' or 'Yeah, that makes sense 👍'. "
-            "Do NOT skip emojis entirely — they are part of the conversational warmth for this response.",
-            "- Never use 5+ emojis in a row. Keep emoji use natural, not spammy."
+            "- EMOJI REQUIREMENT: Keep emojis light and natural—0 on plain greetings, formal/legal/medical replies, or upset users; at most 1–2 subtle, relevant Unicode emojis when helpful or matching the user's tone."
         ]
 
     def _build_depth_directive(self, strategy: ResponseStrategy) -> str:
@@ -229,33 +162,40 @@ class StyleController:
 
         item_set = set(valid_items)
 
-        # ── Pure prose (conversational/emotional responses) ──────────────────────
+        # ── Pure prose (conversational/emotional responses or standalone <canvas> drafts) ──
         if item_set == {"paragraphs"}:
             return (
-                "- FORMAT REQUIREMENT: Respond in natural, flowing prose. "
-                "Do NOT use markdown headers (##), bullet points (- or *), or numbered lists. "
-                "Write as you would speak — in connected sentences and paragraphs."
+                "- FORMAT REQUIREMENT: For casual conversation or emotional replies, use natural flowing prose. "
+                "For standalone written deliverables (email, SOP, letter, essay, cover letter, resume, proposal, report), "
+                "place the complete draft inside `<canvas title=\"Clear Title\">...</canvas>` with cohesive prose and Markdown formatting inside it. "
+                "If the user asks for a comparison or structured table, use a proper Markdown table (`| Col | Col |`)."
             )
 
-        # ── Headers + bullets (information, explanation, planning, problem solving) ──
+        # ── Table + bullets/headers (comparisons, decisions, schedules, structured info) ──
+        if "table" in item_set:
+            return (
+                "- FORMAT REQUIREMENT: Choose the clearest rich Markdown layout for the question: "
+                "use a **Markdown table** (`| Column | Column |` with a `| --- | --- |` header separator) whenever "
+                "comparing 2+ options or presenting specs, prices, schedules, budgets, plans, or pros/cons; "
+                "use **section headers** (`### Header`) and **bullet points** (`- **Key Term:** detail`) for narrative breakdowns; "
+                "and put any code or commands inside fenced code blocks with language tags (e.g. ```python)."
+            )
+
+        # ── Headers + bullets (explanation, problem solving) ──
         if "headers" in item_set and "bullet points" in item_set:
             return (
-                "- FORMAT REQUIREMENT: Use structured markdown formatting to make your response easy to scan and understand. "
-                "Use bold section headers (### Header) to group related points. "
-                "Under each header, use bullet points (- item) for individual items. "
-                "Use **bold** for the key term or concept at the start of a bullet, followed by a dash and the explanation. "
-                "Example: '**Reasoning** — analyze problems, requirements, and complex ideas.' "
-                "Only use a header if there are genuinely 2+ bullets under it — don't create a header for a single point. "
-                "Do NOT use headers as decorative labels for single sentences."
+                "- FORMAT REQUIREMENT: Structure your response cleanly using Markdown: "
+                "(1) Begin with a concise, direct summary paragraph; "
+                "(2) Break down details using bold section headers (`### Header`) and bullet points (`- **Key Term:** explanation`); "
+                "(3) Use a **Markdown table** whenever comparing items or showing structured multi-column data; "
+                "(4) Put any code or commands inside fenced code blocks with language tags (e.g. ```python)."
             )
 
-        # ── Bullets only (comparisons, decision support) ─────────────────────────
+        # ── Bullets only ──
         if "bullet points" in item_set:
             return (
-                "- FORMAT REQUIREMENT: Present your response as a structured list using bullet points (- item). "
-                "Use **bold** for the key term or label at the start of each bullet. "
-                "Keep each bullet tight — one idea per bullet. "
-                "Only add a short intro sentence before the list if context genuinely needs it."
+                "- FORMAT REQUIREMENT: Present your response cleanly using bullet points (`- **Key:** detail`) "
+                "or a **Markdown table** if comparing multiple options/attributes. Keep each point crisp and scannable."
             )
 
         # ── Fallback for any other combination ───────────────────────────────────

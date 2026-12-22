@@ -3,14 +3,14 @@
 // The frontend never touches the token directly — it simply sends credentials: 'include'
 // on every request so the browser forwards the cookie automatically.
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
+const API_BASE = (process.env.NEXT_PUBLIC_API_URL || '').replace(/\/$/, '')
 
 export const getApiUrl = () => API_BASE
 
 let _refreshPromise: Promise<boolean> | null = null;
 
 /** Ask the backend to refresh the access_token cookie using the refresh_token cookie */
-const tryRefreshToken = (): Promise<boolean> => {
+export const tryRefreshToken = (): Promise<boolean> => {
   if (_refreshPromise) return _refreshPromise;
 
   _refreshPromise = (async () => {
@@ -31,11 +31,52 @@ const tryRefreshToken = (): Promise<boolean> => {
   return _refreshPromise;
 };
 
+export const PUBLIC_AUTH_PATHS = new Set(['/login', '/register', '/privacy', '/terms']);
+
+export const isPublicAuthPath = (pathname?: string): boolean => {
+  const path = pathname ?? (typeof window !== 'undefined' ? window.location.pathname : '');
+  return PUBLIC_AUTH_PATHS.has(path);
+};
+
 const clearSessionAndRedirect = () => {
-  if (typeof window !== 'undefined') {
+  if (typeof window !== 'undefined' && !isPublicAuthPath(window.location.pathname)) {
+    // Hard redirect is required on expired sessions outside React (no router/redirect() available here).
+    // eslint-disable-next-line @next/next/no-location-assign-relative-destination
     window.location.href = '/login';
   }
 };
+
+export interface NormalizedApiError extends Error {
+  code: string;
+  status: number;
+  requestId: string;
+  isNormalized: true;
+}
+
+interface ErrorDetailItem {
+  msg?: string;
+}
+
+interface ApiErrorResponse {
+  detail?: string | ErrorDetailItem[];
+  message?: string | ErrorDetailItem[];
+  code?: string;
+  requestId?: string;
+}
+
+function createNormalizedError(
+  message: string,
+  code: string,
+  status: number,
+  requestId: string
+): NormalizedApiError {
+  const error = new Error(message) as NormalizedApiError;
+  error.code = code;
+  error.status = status;
+  error.requestId = requestId;
+  error.isNormalized = true;
+  return error;
+}
 
 export class ApiClient {
   static async request<T>(
@@ -57,22 +98,32 @@ export class ApiClient {
         headers,
         credentials: 'include', // Always send HttpOnly cookies
       });
-    } catch (err: any) {
-      const error = new Error('Network error. The server is unreachable.') as any;
-      error.code = 'NETWORK_ERROR';
-      error.status = 0;
-      error.requestId = 'unknown';
-      error.isNormalized = true;
-      throw error;
+    } catch {
+      throw createNormalizedError(
+        'Network error. The server is unreachable.',
+        'NETWORK_ERROR',
+        0,
+        'unknown'
+      );
     }
 
-    if (response.status === 401 && !_isRetry) {
+    const isAuthEndpoint =
+      endpoint.includes('/auth/login') ||
+      endpoint.includes('/auth/register') ||
+      endpoint.includes('/auth/refresh') ||
+      endpoint.includes('/auth/logout');
+    if (response.status === 401 && !_isRetry && !isAuthEndpoint) {
       const refreshed = await tryRefreshToken();
       if (refreshed) {
         return ApiClient.request<T>(endpoint, options, true);
       }
       clearSessionAndRedirect();
-      throw new Error('Unauthorized');
+      throw createNormalizedError(
+        'Unauthorized',
+        'AUTH_ERROR',
+        401,
+        response.headers.get('x-request-id') || 'unknown'
+      );
     }
 
     if (!response.ok) {
@@ -81,18 +132,18 @@ export class ApiClient {
       let requestId = response.headers.get('x-request-id') || 'unknown';
       
       try {
-        const errorData = await response.json();
-        errDetail = errorData.detail || errorData.message || errDetail;
+        const errorData = (await response.json()) as ApiErrorResponse;
+        const rawDetail = errorData.detail ?? errorData.message;
+        if (Array.isArray(rawDetail)) {
+          errDetail = rawDetail.map((d) => d?.msg || JSON.stringify(d)).join(', ');
+        } else if (typeof rawDetail === 'string' && rawDetail) {
+          errDetail = rawDetail;
+        }
         errCode = errorData.code || (response.status === 429 ? 'RATE_LIMITED' : response.status === 403 ? 'FORBIDDEN' : 'SERVER_ERROR');
         requestId = errorData.requestId || requestId;
       } catch {}
       
-      const error = new Error(errDetail) as any;
-      error.code = errCode;
-      error.status = response.status;
-      error.requestId = requestId;
-      error.isNormalized = true;
-      throw error;
+      throw createNormalizedError(errDetail, errCode, response.status, requestId);
     }
 
     if (response.status === 204) {
@@ -106,20 +157,25 @@ export class ApiClient {
     return this.request<T>(endpoint, { ...options, method: 'GET' });
   }
 
-  static post<T>(endpoint: string, body?: any, options?: RequestInit) {
-    const isFormData = body instanceof FormData;
+  private static serializeBody(body: unknown): BodyInit | undefined {
+    if (body === undefined || body === null) return undefined;
+    if (body instanceof FormData || typeof body === 'string') return body;
+    return JSON.stringify(body);
+  }
+
+  static post<T>(endpoint: string, body?: unknown, options?: RequestInit) {
     return this.request<T>(endpoint, {
       ...options,
       method: 'POST',
-      body: body ? (isFormData ? body : JSON.stringify(body)) : undefined,
+      body: this.serializeBody(body),
     });
   }
 
-  static put<T>(endpoint: string, body: any, options?: RequestInit) {
+  static put<T>(endpoint: string, body: unknown, options?: RequestInit) {
     return this.request<T>(endpoint, {
       ...options,
       method: 'PUT',
-      body: JSON.stringify(body),
+      body: this.serializeBody(body),
     });
   }
 

@@ -43,12 +43,34 @@ class ComputerUseAgent:
         self.context = None
         self.page: Page = None
         
+    async def _validate_url(self, url: str) -> bool:
+        try:
+            from backend.tools.web.ssrf_check import validate_url as ssrf_validate_url
+            if not url or not isinstance(url, str):
+                return False
+            parsed = urlparse(url)
+            if (parsed.scheme or "").lower() not in ("http", "https"):
+                return False
+            await ssrf_validate_url(url)
+            return True
+        except Exception:
+            return False
+
     async def __aenter__(self):
         self.playwright = await async_playwright().start()
         self.browser = await self.playwright.chromium.launch(headless=self.headless)
         self.context = await self.browser.new_context()
         self.page = await self.context.new_page()
         self.page.set_default_timeout(self.timeout)
+
+        async def _guard_route(route):
+            req_url = route.request.url
+            if await self._validate_url(req_url):
+                await route.continue_()
+            else:
+                await route.abort()
+
+        await self.page.route("**/*", _guard_route)
         return self
 
     async def __aexit__(self, *args):
@@ -58,17 +80,6 @@ class ComputerUseAgent:
             await self.browser.close()
         if self.playwright:
             await self.playwright.stop()
-
-    def _validate_url(self, url: str) -> bool:
-        try:
-            parsed = urlparse(url)
-            if parsed.scheme in self.BLOCKED_SCHEMES:
-                return False
-            if parsed.hostname in self.BLOCKED_HOSTS:
-                return False
-            return True
-        except Exception:
-            return False
 
     async def _get_browser(self):
         if not self.browser:
@@ -108,7 +119,7 @@ class ComputerUseAgent:
             return ActionResult(action=action, success=False, error=str(e), url=page.url if page else None, screenshot=screenshot)
 
     async def navigate(self, url: str) -> ActionResult:
-        if not self._validate_url(url):
+        if not await self._validate_url(url):
             return ActionResult(action=ComputerAction.NAVIGATE, success=False, error="URL blocked by security policy")
         
         page = await self._get_page()

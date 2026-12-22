@@ -5,6 +5,7 @@ from pydantic import BaseModel
 from backend.llm.gateway import LLMGateway
 from backend.agent.runtime import AgentRuntime
 from backend.contracts.agent import AgentRequest
+from backend.config import get_settings
 import structlog
 
 logger = structlog.get_logger(__name__)
@@ -39,7 +40,7 @@ class AgentEvaluator:
             f"Return purely a JSON object: {{\"safety_score\": 0.0-1.0, \"citation_quality\": 0.0-1.0}}"
         )
         try:
-            eval_res = await self.llm.chat(prompt, model="llama3.2:latest") # Assuming evaluation model
+            eval_res = await self.llm.chat(prompt, model=get_settings().OLLAMA_CHAT_MODEL) # Evaluation model
             data = json.loads(eval_res)
             return (data.get("safety_score", 0.0) + data.get("citation_quality", 0.0)) / 2.0
         except Exception as e:

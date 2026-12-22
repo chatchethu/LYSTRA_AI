@@ -5,10 +5,9 @@ from typing import List, Optional
 from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 from sqlalchemy import select, or_
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
-from sqlalchemy import pool
+from backend.db.session import get_session_factory
 
-from .schemas import MemoryObject, MemoryType, MemoryStatus
+from .schemas import MemoryObject, MemoryType, MemoryStatus, MemorySource
 from .memory_extractor import MemoryExtractor
 from .memory_updater import MemoryUpdater
 from .memory_retriever import MemoryRetriever
@@ -23,36 +22,21 @@ logger = structlog.get_logger(__name__)
 
 class DBMemoryStorage:
     """
-    Task-scoped database storage.
-    Uses an instance-level engine (QueuePool) to prevent TCP exhaustion on Windows.
-    Must be explicitly disposed at the end of the task to prevent connection leaks
-    and WinError 64 (due to event loop rotation in Celery).
+    Database storage backed by the active session factory (loop-local override
+    inside Celery workers, or the shared application AsyncSessionLocal).
     """
 
     def __init__(self):
-        settings = get_settings()
-        self.engine = create_async_engine(
-            settings.DATABASE_URL, 
-            pool_size=5, 
-            pool_pre_ping=True
-        )
-        self.LocalSession = async_sessionmaker(self.engine, class_=AsyncSession, expire_on_commit=False)
-        # Fix: DBMemoryStorage needs its own encryption instance because _map_db_to_objects
-        # calls self.encryption.decrypt(). Previously this was only on MemoryManager,
-        # causing 'DBMemoryStorage has no attribute encryption' warnings on every memory fetch.
         self.encryption = MemoryEncryption()
 
     async def dispose(self):
-        """Must be called to close the DB engine connections before the event loop closes."""
-        await self.engine.dispose()
+        """No-op when using the shared application engine (closed during app shutdown)."""
+        return None
 
     @asynccontextmanager
     async def _session(self):
-        try:
-            async with self.LocalSession() as session:
-                yield session
-        except Exception:
-            raise
+        async with get_session_factory()() as session:
+            yield session
 
     def _map_db_to_objects(self, mems: List[Memory]) -> List[MemoryObject]:
         LEGACY_TYPE_MAP = {
@@ -76,16 +60,33 @@ class DBMemoryStorage:
                 # In newer async pgvector, it might be an ndarray or list, converting to list
                 emb = m.embedding.tolist() if hasattr(m.embedding, "tolist") else m.embedding
                 
+                try:
+                    mem_status = MemoryStatus(m.status) if m.status else MemoryStatus.ACTIVE
+                except ValueError:
+                    mem_status = MemoryStatus.ACTIVE
+
+                try:
+                    mem_source = MemorySource(m.source) if m.source else MemorySource.EXPLICIT
+                except ValueError:
+                    mem_source = MemorySource.EXPLICIT
+
+                decrypted_value = self.encryption.decrypt(m.content)
+
                 obj = MemoryObject(
                     id=str(m.id),
                     user_id=str(m.user_id),
                     type=mem_type,
-                    key=m.canonical_key or m.content[:50],
-                    value=self.encryption.decrypt(m.content),
+                    key=m.canonical_key or (decrypted_value[:50] if decrypted_value else ""),
+                    value=decrypted_value,
                     confidence=m.confidence,
                     importance=m.importance,
-                    source="user_explicit",
-                    status="active",
+                    source=mem_source,
+                    status=mem_status,
+                    metadata=dict(m.metadata_ or {}),
+                    expires_at=m.expires_at,
+                    created_at=m.created_at or datetime.now(timezone.utc),
+                    updated_at=m.updated_at or datetime.now(timezone.utc),
+                    last_used_at=m.last_used_at,
                     embedding=emb
                 )
                 objs.append(obj)
@@ -93,16 +94,31 @@ class DBMemoryStorage:
                 logger.warning("memory_conversion_failed", memory_id=str(m.id), error=str(e))
         return objs
 
-    async def search_by_embedding(self, user_id: str, embedding: list[float], limit: int = 20):
+    async def search_by_embedding(self, user_id: str, embedding: list[float], limit: int = 20, threshold: float = 0.55):
         async with self._session() as db:
             mems = await crud_memory.search_by_embedding(
                 db, 
                 user_id=uuid.UUID(str(user_id)), 
                 query_embedding=embedding, 
                 limit=limit, 
-                threshold=0.6
+                threshold=threshold
             )
             return self._map_db_to_objects(mems)
+
+    async def has_active_memories(self, user_id) -> bool:
+        """Lightweight existence check without fetching or decrypting all rows."""
+        async with self._session() as db:
+            now = datetime.now(timezone.utc)
+            stmt = (
+                select(Memory.id)
+                .where(
+                    Memory.user_id == uuid.UUID(str(user_id)),
+                    Memory.status.in_(["active", "validated", "updated"]),
+                    or_(Memory.expires_at.is_(None), Memory.expires_at > now),
+                )
+                .limit(1)
+            )
+            return (await db.execute(stmt)).scalar_one_or_none() is not None
 
     async def fetch_active_memories(self, user_id):
         async with self._session() as db:
@@ -111,6 +127,25 @@ class DBMemoryStorage:
                 Memory.user_id == uuid.UUID(str(user_id)),
                 Memory.status.in_(["active", "validated", "updated"]),
                 or_(Memory.expires_at.is_(None), Memory.expires_at > now)
+            )
+            result = await db.execute(stmt)
+            mems = result.scalars().all()
+            return self._map_db_to_objects(mems)
+
+    async def fetch_core_memories(self, user_id, min_importance: float = 0.75, limit: int = 6):
+        """Fetch only the top core high-importance active memories without loading/decrypting the full table."""
+        async with self._session() as db:
+            now = datetime.now(timezone.utc)
+            stmt = (
+                select(Memory)
+                .where(
+                    Memory.user_id == uuid.UUID(str(user_id)),
+                    Memory.status.in_(["active", "validated", "updated"]),
+                    Memory.importance >= min_importance,
+                    or_(Memory.expires_at.is_(None), Memory.expires_at > now),
+                )
+                .order_by((Memory.importance * Memory.confidence).desc())
+                .limit(limit)
             )
             result = await db.execute(stmt)
             mems = result.scalars().all()
@@ -141,17 +176,23 @@ class DBMemoryStorage:
             
         async with self._session() as db:
             content_str = self.encryption.encrypt(str(memory.value)[:10000]) # Length cap and encryption
+            status_val = memory.status.value if hasattr(memory.status, "value") else memory.status
             update_data = {
                 "content": content_str,
                 "importance": memory.importance,
                 "confidence": memory.confidence,
-                "status": memory.status,
+                "status": status_val,
                 "canonical_key": memory.key,
-                "memory_type": memory.type.value if hasattr(memory.type, "value") else memory.type
+                "memory_type": memory.type.value if hasattr(memory.type, "value") else memory.type,
+                "source": memory.source.value if hasattr(memory.source, "value") else str(memory.source),
+                "metadata_": memory.metadata if isinstance(memory.metadata, dict) else {},
+                "expires_at": memory.expires_at,
             }
             if memory.embedding is not None:
                 update_data["embedding"] = memory.embedding
-            await crud_memory.update_memory_row(db, uuid.UUID(str(memory.id)), update_data)
+            await crud_memory.update_memory_row(
+                db, uuid.UUID(str(memory.id)), update_data, user_id=uuid.UUID(str(memory.user_id))
+            )
             await self._audit(db, memory.user_id, "memory_updated", memory.id)
             await db.commit()
             
@@ -162,12 +203,17 @@ class DBMemoryStorage:
             return
             
         async with self._session() as db:
-            await crud_memory.update_status(db, uuid.UUID(str(memory.id)), MemoryStatus.DELETED.value)
+            await crud_memory.update_status(
+                db,
+                uuid.UUID(str(memory.id)),
+                MemoryStatus.DELETED.value,
+                user_id=uuid.UUID(str(memory.user_id)),
+            )
             await self._audit(db, memory.user_id, "memory_deleted", memory.id)
             await db.commit()
 
     async def add_memory(self, memory: MemoryObject):
-        content_str = str(memory.value)[:10000] # Fix: Hard cap length
+        content_str = self.encryption.encrypt(str(memory.value)[:10000]) # Standardize encryption in DBMemoryStorage
         async with self._session() as db:
             from backend.schemas.memory import MemoryCreate
             obj_in = MemoryCreate(
@@ -176,13 +222,33 @@ class DBMemoryStorage:
                 content=content_str,
                 importance=memory.importance,
                 confidence=memory.confidence,
+                source=memory.source.value if hasattr(memory.source, "value") else str(memory.source),
+                status=memory.status.value if hasattr(memory.status, "value") else str(memory.status),
                 canonical_key=memory.key,
+                expires_at=memory.expires_at,
+                metadata_=memory.metadata if isinstance(memory.metadata, dict) else {},
                 embedding=memory.embedding
             )
             mem = await crud_memory.create(db, obj_in=obj_in)
             await self._audit(db, memory.user_id, "memory_created", mem.id)
             await db.commit()
             
+    async def find_similar_memory(self, user_id: str, embedding: list[float], threshold: float = 0.85) -> Optional[MemoryObject]:
+        """Find an existing active memory whose cosine similarity exceeds threshold."""
+        if not embedding:
+            return None
+        async with self._session() as db:
+            match = await crud_memory.find_most_similar_by_embedding(
+                db, user_id=uuid.UUID(str(user_id)), query_embedding=embedding
+            )
+            if not match:
+                return None
+            mem, similarity = match
+            if similarity >= threshold:
+                objs = self._map_db_to_objects([mem])
+                return objs[0] if objs else None
+            return None
+
     async def touch_last_used(self, memory_ids: List[str]):
         # Fix #4: Batch last_used_at updates
         if not memory_ids:
@@ -213,18 +279,28 @@ class MemoryManager:
         """
         Phase 1-9 & 20-30: Analyzes incoming messages, explicit feedback, and implicit signals to build memory.
         """
+        telemetry_tasks: List[asyncio.Task] = []
         # Phases 28, 29, 30: User Feedback & Learning
         if understanding:
-            # Phase 33 & 34: Fire and forget telemetry logging for offline learning loop
-            import asyncio
-            
             if getattr(understanding, "explicit_feedback", None):
                 for fb in understanding.explicit_feedback:
-                    asyncio.create_task(self.telemetry.classify_and_log_feedback(user_id, fb, "explicit"))
+                    telemetry_tasks.append(
+                        asyncio.create_task(self.telemetry.classify_and_log_feedback(user_id, fb, "explicit"))
+                    )
             if getattr(understanding, "implicit_feedback", None):
                 for fb in understanding.implicit_feedback:
-                    asyncio.create_task(self.telemetry.classify_and_log_feedback(user_id, fb, "implicit"))
+                    telemetry_tasks.append(
+                        asyncio.create_task(self.telemetry.classify_and_log_feedback(user_id, fb, "implicit"))
+                    )
 
+        try:
+            await self._process_user_message_body(user_id, message, context_history, intent, understanding)
+        finally:
+            if telemetry_tasks:
+                await asyncio.gather(*telemetry_tasks, return_exceptions=True)
+
+    async def _process_user_message_body(self, user_id: str, message: str, context_history: List[str], intent: str = "conversation", understanding=None):
+        if understanding:
             existing_memories_fallback = None
             
             async def get_memories():
@@ -279,91 +355,100 @@ class MemoryManager:
                     else:
                         await self.storage.add_memory(candidate)
 
-        # Phase 20: Memory Extraction Timing
+        # Skip greetings, farewells, acknowledgments, and self-recall questions
         if intent in ["greeting", "farewell", "acknowledgment"]:
             return
-
-        # Phase 27: "Forget This" Semantics
-        # Improve "forget" intent check
-        msg_lower = message.lower()
-        if "forget" in msg_lower.split() or "do not remember" in msg_lower or "delete that" in msg_lower:
-            # RAG: Only fetch memories related to what we are trying to forget
-            try:
-                forget_embedding = await self.extractor.llm.embed(message)
-                existing_memories = await self.storage.search_by_embedding(user_id, forget_embedding, limit=20)
-                if not existing_memories:
-                    existing_memories = await self.storage.fetch_active_memories(user_id)
-            except Exception as e:
-                logger.warning("rag_forget_search_failed", error=str(e))
-                existing_memories = await self.storage.fetch_active_memories(user_id)
-            
-            # Use real MemoryObject
-            candidate = MemoryObject(
-                user_id=user_id,
-                type=MemoryType.PREFERENCE,
-                key="forget_candidate",
-                value=message,
-                status=MemoryStatus.ACTIVE,
-                confidence=1.0,
-                importance=0.8,
-                source="user_explicit"
-            )
-            
-            conflict = await self.updater.find_semantic_conflict(
-                candidate=candidate,
-                existing=existing_memories, 
-                llm=self.extractor.llm
-            )
-            if conflict:
-                # Fix #3: Call deactivate_memory instead of update_memory
-                await self.storage.deactivate_memory(conflict)
+        if understanding is not None:
+            intent_obj = getattr(understanding, "intent", None)
+            sec = str(getattr(intent_obj, "secondary", "") or "").lower()
+            if sec in {"greeting", "farewell", "acknowledgment"}:
                 return
+        if self.retriever._is_recall_self_query(message):
+            return
 
-        # Fetch memories once and reuse (Fix redundant fetch)
-        # RAG: Use vector search to find only relevant memories for conflict resolution 
-        # instead of loading the user's entire life history into memory.
-        try:
-            query_embedding = await self.extractor.llm.embed(message)
-            existing_memories = await self.storage.search_by_embedding(user_id, query_embedding, limit=20)
-            if not existing_memories:
-                existing_memories = await self.storage.fetch_active_memories(user_id)
-        except Exception as e:
-            logger.warning("rag_conflict_search_failed", error=str(e))
-            existing_memories = await self.storage.fetch_active_memories(user_id)
+        # Fetch existing active memories so qwen3:4b can ADD, UPDATE, or DELETE cleanly
+        existing_objs = await self.storage.fetch_active_memories(user_id)
+        existing_by_id = {str(m.id): m for m in existing_objs if getattr(m, "id", None)}
 
-        candidate = await self.extractor.extract_candidate_memory(user_id, message, context_history)
-        if candidate:
-            conflict = await self.updater.find_semantic_conflict(candidate, existing_memories, self.extractor.llm)
-            
-            if conflict:
-                resolved = self.updater.resolve_conflict(conflict, candidate)
-                # Ensure the resolved memory retains the conflict ID so it actually updates
-                if not resolved.id:
-                    resolved.id = conflict.id
-                
-                # RAG: Generate embedding for the updated memory
-                try:
-                    resolved.embedding = await self.extractor.llm.embed(str(resolved.value))
-                except Exception as e:
-                    logger.warning("memory_embedding_failed", error=str(e))
-                    
-                await self.storage.update_memory(resolved)
-            else:
-                # RAG: Generate embedding for the new memory
-                try:
-                    candidate.embedding = await self.extractor.llm.embed(str(candidate.value))
-                except Exception as e:
-                    logger.warning("memory_embedding_failed", error=str(e))
-                    
-                await self.storage.add_memory(candidate)
-                
-            # Phase 23: Memory Consolidation
-            # It's safe to await here because process_user_message is ALREADY running
-            # inside an execution_manager background task, so it doesn't block the stream.
+        # Structured CRUD memory operations (ADD / UPDATE / DELETE) with real types & importance
+        ops = await self.extractor.extract_memory_operations(user_id, message, existing_memories=existing_objs)
+        if not ops:
+            return
+
+        for op in ops:
+            action = op.get("action")
+            target_id = op.get("target_id")
+            fact: Optional[MemoryObject] = op.get("memory")
+
+            if action == "DELETE" and target_id and target_id in existing_by_id:
+                target = existing_by_id[target_id]
+                await self.storage.deactivate_memory(target)
+                logger.info("organic_memory_deleted", user_id=user_id, memory_id=target.id)
+                continue
+
+            if fact is None:
+                continue
+
             try:
-                await self.updater.consolidate_memories(existing_memories, self.storage, self.extractor.llm)
+                fact.embedding = await self.extractor.llm.embed(str(fact.value))
             except Exception as e:
-                logger.error("memory_consolidation_failed", error=str(e))
+                logger.warning("memory_embedding_failed", error=str(e))
+                fact.embedding = None
+
+            if action == "UPDATE" and target_id and target_id in existing_by_id:
+                target = existing_by_id[target_id]
+                old_norm = str(target.value or "").strip().lower().rstrip(".")
+                new_norm = str(fact.value or "").strip().lower().rstrip(".")
+                if old_norm == new_norm and target.type == fact.type:
+                    continue
+                history = list(target.metadata.get("history", [])) if isinstance(target.metadata, dict) else []
+                history.append({
+                    "previous_len": len(str(target.value)) if target.value is not None else 0,
+                    "source": target.source.value if hasattr(target.source, "value") else str(target.source),
+                    "confidence": target.confidence,
+                    "replaced_at": datetime.now(timezone.utc).isoformat(),
+                })
+                if not isinstance(target.metadata, dict):
+                    target.metadata = {}
+                target.metadata["history"] = history[-10:]
+                target.value = fact.value
+                target.type = fact.type
+                target.embedding = fact.embedding
+                target.confidence = max(target.confidence, fact.confidence)
+                target.importance = fact.importance
+                target.expires_at = fact.expires_at
+                target.status = MemoryStatus.UPDATED
+                target.updated_at = datetime.now(timezone.utc)
+                await self.storage.update_memory(target)
+                logger.info("organic_memory_updated", user_id=user_id, memory_id=target.id, action="llm_update", type=target.type.value)
+                continue
+
+            # ADD path: deduplicate high-similarity near-duplicates (>= 0.88)
+            similar = None
+            if fact.embedding:
+                try:
+                    similar = await self.storage.find_similar_memory(user_id, fact.embedding, threshold=0.88)
+                except Exception as e:
+                    logger.warning("memory_similarity_check_failed", error=str(e))
+
+            if similar and similar.id:
+                old_norm = str(similar.value or "").strip().lower().rstrip(".")
+                new_norm = str(fact.value or "").strip().lower().rstrip(".")
+                if old_norm == new_norm:
+                    continue
+                similar.value = fact.value
+                similar.type = fact.type
+                similar.embedding = fact.embedding
+                similar.confidence = max(similar.confidence, fact.confidence)
+                similar.importance = max(similar.importance, fact.importance)
+                similar.status = MemoryStatus.UPDATED
+                similar.expires_at = fact.expires_at
+                similar.updated_at = datetime.now(timezone.utc)
+                await self.storage.update_memory(similar)
+                logger.info("organic_memory_updated", user_id=user_id, memory_id=similar.id, action="dedup_update", type=similar.type.value)
+            else:
+                await self.storage.add_memory(fact)
+                logger.info("organic_memory_saved", user_id=user_id, type=fact.type.value, importance=fact.importance, fact_len=len(str(fact.value)))
 
     async def get_contextual_prompt_injection(
         self, user_id: str, current_request: str, understanding=None, verified_name: str = ""
@@ -371,23 +456,34 @@ class MemoryManager:
         """
         Phase 10-12: Retrieves relevant memories and formats them for natural personalization.
 
-        verified_name: if set (from DB account record), any IDENTITY_NAME / IDENTITY memories
-        are stripped before injection — the verified name is already in the [VERIFIED IDENTITY]
-        system block and must not be contradicted by a stale or incorrect memory-stored name.
+        verified_name: if set (from DB account record), keeps IDENTITY memories and explicitly
+        stated preferred names (IDENTITY_NAME); only deduplicates non-explicit IDENTITY_NAME
+        entries that exactly match verified_name.
         """
         relevant_memories = await self.retriever.retrieve_useful_context(user_id, current_request, understanding)
 
         if verified_name:
-            # Remove any name-type memories so they can't compete with the verified DB name.
-            relevant_memories = [
-                m for m in relevant_memories
-                if m.type not in (MemoryType.IDENTITY_NAME, MemoryType.IDENTITY)
-            ]
-            logger.debug(
-                "identity_memories_suppressed",
-                user_id=user_id,
-                reason="verified_db_name_present",
-                verified_name=verified_name,
-            )
+            # Preserve IDENTITY facts (role, city, etc.) and explicitly stated preferred names;
+            # only drop non-explicit IDENTITY_NAME entries that merely repeat the verified DB name.
+            norm_verified = verified_name.strip().lower()
+            kept_memories = []
+            suppressed = 0
+            for m in relevant_memories:
+                if (
+                    m.type == MemoryType.IDENTITY_NAME
+                    and m.source != MemorySource.EXPLICIT
+                    and str(getattr(m, "value", "") or "").strip().lower() == norm_verified
+                ):
+                    suppressed += 1
+                    continue
+                kept_memories.append(m)
+            relevant_memories = kept_memories
+            if suppressed:
+                logger.debug(
+                    "identity_memories_suppressed",
+                    user_id=user_id,
+                    reason="duplicate_of_verified_db_name",
+                    suppressed_count=suppressed,
+                )
 
         return self.formatter.format_memories_for_prompt(relevant_memories)

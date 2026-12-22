@@ -6,7 +6,10 @@ Validates MIME type + magic bytes. Never trusts filenames alone.
 """
 from __future__ import annotations
 
+import structlog
 from backend.multimodal.file_context import FileContext, FileType, FileStatus
+
+logger = structlog.get_logger(__name__)
 
 # Allowed MIME types and their extensions
 _ALLOWED = {
@@ -38,10 +41,25 @@ _ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".pdf", ".doc", ".docx"
 MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024  # 50 MB
 
 
+_EXTENSION_FILE_TYPES: dict[str, FileType] = {
+    ".jpg": FileType.IMAGE,
+    ".jpeg": FileType.IMAGE,
+    ".png": FileType.IMAGE,
+    ".webp": FileType.IMAGE,
+    ".pdf": FileType.PDF,
+    ".doc": FileType.DOCUMENT,
+    ".docx": FileType.DOCUMENT,
+}
+
+
 def detect_mime_from_bytes(file_bytes: bytes) -> str | None:
     """Detect MIME type from magic bytes. Returns None if unrecognized."""
+    if not file_bytes:
+        return None
     for magic, mime in _MAGIC_SIGNATURES.items():
         if file_bytes[:len(magic)] == magic:
+            if mime == "image/webp" and file_bytes[8:12] != b"WEBP":
+                continue
             return mime
     return None
 
@@ -82,15 +100,29 @@ class FileRouter:
                 "Allowed: JPG, PNG, WEBP, PDF, DOC, DOCX"
             )
 
-        # Cross-check declared MIME vs magic bytes
+        # Cross-check extension, declared MIME, and magic bytes for spoofing.
         detected_mime = detect_mime_from_bytes(file_bytes)
-        declared_ok = content_type in _ALLOWED
-        detected_ok = detected_mime in _ALLOWED if detected_mime else True
+        expected_type = _EXTENSION_FILE_TYPES.get(ext)
 
-        if not declared_ok and not detected_ok:
+        if detected_mime is None:
             return False, (
-                f"Unsupported file type. Only images (JPG/PNG/WEBP), PDF, and Word documents are allowed."
+                f"Unrecognized or unsupported file signature for '{ext}'. "
+                "Only valid images (JPG/PNG/WEBP), PDF, and Word documents are allowed."
             )
+
+        detected_type = _ALLOWED.get(detected_mime)
+        if detected_type is None or detected_type != expected_type:
+            return False, (
+                f"File contents do not match the declared extension '{ext}'."
+            )
+
+        declared_mime = (content_type or "").split(";", 1)[0].strip().lower()
+        if declared_mime and declared_mime not in ("application/octet-stream", ""):
+            declared_type = _ALLOWED.get(declared_mime)
+            if declared_type is None or declared_type != detected_type:
+                return False, (
+                    f"Declared content type '{declared_mime}' does not match file contents."
+                )
 
         return True, ""
 
@@ -113,13 +145,13 @@ class FileRouter:
             )
 
         if file_type == FileType.IMAGE:
-            print(f"[LYSTRA] Image processing started for {filename}")
+            logger.info("file_processing_started", file_id=file_id, file_type="image", filename=filename)
             return await self.image_processor.process(file_id, filename, file_bytes)
         elif file_type == FileType.PDF:
-            print(f"[LYSTRA] PDF processing started for {filename}")
+            logger.info("file_processing_started", file_id=file_id, file_type="pdf", filename=filename)
             return await self.pdf_processor.process(file_id, filename, file_bytes)
         elif file_type == FileType.DOCUMENT:
-            print(f"[LYSTRA] Document processing started for {filename}")
+            logger.info("file_processing_started", file_id=file_id, file_type="document", filename=filename)
             return await self.doc_processor.process(file_id, filename, file_bytes)
         else:
             return FileContext(

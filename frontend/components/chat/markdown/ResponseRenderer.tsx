@@ -1,10 +1,12 @@
 import React, { memo, useMemo } from "react";
+import Image from "next/image";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import { CodeBlock } from "./CodeBlock";
 import { normalizeResponse } from "../../../utils/responseNormalizer";
 import { ResponseErrorBoundary } from "./ResponseErrorBoundary";
+import { getSafeUrl } from "@/lib/utils/url";
 
 interface ResponseRendererProps {
   content: string;
@@ -71,9 +73,9 @@ const markdownComponents: Components = {
   },
   // 1. Detect block-level by wrapping via the pre component instead of guessing from code
   pre({ children }) {
-    const child = (children as React.ReactElement)?.props;
-    if (child?.className) {
-      const match = /language-(\w+)/.exec(child.className);
+    const child = (children as React.ReactElement<{ children?: React.ReactNode; className?: string }> | null)?.props;
+    if (child && child.children !== undefined) {
+      const match = child.className ? /language-([\w-]+)/.exec(child.className) : null;
       return (
         <div className="mb-4 mt-2">
           <CodeBlock language={match?.[1] ?? "text"} value={String(child.children).replace(/\n$/, "")} />
@@ -82,12 +84,10 @@ const markdownComponents: Components = {
     }
     return <pre>{children}</pre>;
   },
-  code({ children, ...props }) {
-    // 11. Remove any cast, safely omit node and inline which are standard react-markdown props
-    const { node, inline, className, ...rest } = props as any;
+  code({ children, className }) {
     const combinedClassName = ["bg-white/10 px-1.5 py-0.5 rounded text-[0.85em] font-mono text-primary-light whitespace-pre-wrap break-words", className].filter(Boolean).join(" ");
     return (
-      <code className={combinedClassName} {...rest}>
+      <code className={combinedClassName}>
         {children}
       </code>
     );
@@ -118,13 +118,14 @@ const markdownComponents: Components = {
     );
   },
   a({ children, href, ...props }) {
-    // Phase RL-16 & RL-17: Safe URL Handling
-    if (href?.toLowerCase().trim().startsWith('javascript:')) {
+    // Phase RL-16 & RL-17: Strict URL allowlisting (http:, https:, relative /)
+    const safeHref = getSafeUrl(href);
+    if (!safeHref) {
       return <span className="text-error cursor-not-allowed" title="Unsafe link removed">[Unsafe Link Blocked]</span>;
     }
     return (
       <a 
-        href={href}
+        href={safeHref}
         target="_blank" 
         rel="noopener noreferrer"
         className="text-primary hover:text-primary-light underline decoration-primary/30 hover:decoration-primary transition-colors underline-offset-2"
@@ -134,34 +135,62 @@ const markdownComponents: Components = {
       </a>
     );
   },
-  // 8. Add img renderer
-  img({ src, alt, ...props }) {
-    return <img src={src || ""} alt={alt || ""} loading="lazy" className="max-w-full rounded-md my-2" {...props} />;
+  input({ type, checked, ...props }) {
+    if (type !== "checkbox") return null;
+    return (
+      <input
+        {...props}
+        type="checkbox"
+        checked={Boolean(checked)}
+        disabled
+        readOnly
+        className="mr-1.5 accent-primary align-middle cursor-default"
+      />
+    );
+  },
+  // 8. Add img renderer with strict URL allowlist and no-referrer
+  img({ src, alt }) {
+    const safeSrc = getSafeUrl(typeof src === "string" ? src : undefined);
+    if (!safeSrc) return null;
+    return (
+      <Image
+        src={safeSrc}
+        alt={alt || ""}
+        unoptimized
+        width={0}
+        height={0}
+        sizes="100vw"
+        loading="lazy"
+        referrerPolicy="no-referrer"
+        className="max-w-full w-auto h-auto rounded-md my-2"
+      />
+    );
   }
 };
 
 export const ResponseRenderer = memo(function ResponseRenderer({ content, isStreaming }: ResponseRendererProps) {
+  // Trim trailing newlines while streaming so the inline cursor never jumps to an empty line
+  const sanitizedStreamContent = isStreaming ? (content || "").replace(/\n+$/, "") : content;
+
   // 2, 3, 5: normalizeResponse error boundary and memoization
   const normalizedContent = useMemo(() => {
     try {
-      return normalizeResponse(content);
+      return normalizeResponse(sanitizedStreamContent);
     } catch {
-      return content;
+      return sanitizedStreamContent;
     }
-  }, [content]);
+  }, [sanitizedStreamContent]);
 
   return (
     <ResponseErrorBoundary fallbackContent={content}>
-      <div className={isStreaming ? "streaming-response" : ""}>
-        <ReactMarkdown
-          remarkPlugins={[remarkGfm]}
-          rehypePlugins={[[rehypeSanitize, sanitizeSchema]]}
-          className="text-text-primary text-[16px] leading-[1.65] break-words"
-          components={markdownComponents}
-        >
-          {normalizedContent}
-        </ReactMarkdown>
-      </div>
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
+        rehypePlugins={[[rehypeSanitize, sanitizeSchema]]}
+        className={`text-text-primary text-[16px] leading-[1.65] break-words ${isStreaming ? "streaming-active" : ""}`}
+        components={markdownComponents}
+      >
+        {normalizedContent}
+      </ReactMarkdown>
     </ResponseErrorBoundary>
   );
 });

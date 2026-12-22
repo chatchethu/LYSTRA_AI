@@ -36,48 +36,37 @@ class ModelDef(BaseModel):
 
 class ModelRegistry:
     def __init__(self):
-        self.models: Dict[str, ModelDef] = {
-            settings.OLLAMA_CHAT_MODEL: ModelDef(
-                id=settings.OLLAMA_CHAT_MODEL,
-                version="latest",
-                provider="ollama",
-                capabilities=[ModelCapability.FAST, ModelCapability.TOOL_USE],
-                context_size=8192,
-                priority=10,
-                latency_ms_per_token=10.0,
-                available=True
-            ),
-            settings.OLLAMA_CODE_MODEL: ModelDef(
-                id=settings.OLLAMA_CODE_MODEL,
-                version="latest",
-                provider="ollama",
-                capabilities=[ModelCapability.CODE, ModelCapability.REASONING],
-                context_size=16384,
-                priority=10,
-                latency_ms_per_token=15.0,
-                available=True
-            ),
-            settings.OLLAMA_VISION_MODEL: ModelDef(
-                id=settings.OLLAMA_VISION_MODEL,
-                version="latest",
-                provider="ollama",
-                capabilities=[ModelCapability.VISION],
-                context_size=4096,
-                priority=10,
-                latency_ms_per_token=25.0,
-                available=True
-            ),
-            settings.OLLAMA_EMBEDDING_MODEL: ModelDef(
-                id=settings.OLLAMA_EMBEDDING_MODEL,
-                version="latest",
-                provider="ollama",
-                capabilities=[],
-                context_size=8192,
-                priority=10,
-                latency_ms_per_token=2.0,
-                available=True
-            )
-        }
+        self.models: Dict[str, ModelDef] = {}
+
+        def _upsert(model_id: str, capabilities: List[ModelCapability], context_size: int, latency: float, priority: int = 10):
+            existing = self.models.get(model_id)
+            if existing:
+                merged_caps = list(dict.fromkeys([*existing.capabilities, *capabilities]))
+                self.models[model_id] = existing.model_copy(update={
+                    "capabilities": merged_caps,
+                    "context_size": max(existing.context_size, context_size),
+                    "latency_ms_per_token": min(existing.latency_ms_per_token, latency),
+                    "priority": max(existing.priority, priority),
+                })
+            else:
+                self.models[model_id] = ModelDef(
+                    id=model_id,
+                    version="latest",
+                    provider="ollama",
+                    capabilities=capabilities,
+                    context_size=context_size,
+                    priority=priority,
+                    latency_ms_per_token=latency,
+                    available=True,
+                )
+
+        _upsert(settings.OLLAMA_CHAT_MODEL, [ModelCapability.FAST, ModelCapability.TOOL_USE], 8192, 10.0)
+        _upsert(settings.OLLAMA_CODE_MODEL, [ModelCapability.CODE, ModelCapability.REASONING], 16384, 15.0)
+        if settings.OLLAMA_VISION_MODEL:
+            # Avoid marking a text-only chat model as vision unless distinct
+            if settings.OLLAMA_VISION_MODEL != settings.OLLAMA_CHAT_MODEL or "vl" in settings.OLLAMA_VISION_MODEL.lower() or "llava" in settings.OLLAMA_VISION_MODEL.lower():
+                _upsert(settings.OLLAMA_VISION_MODEL, [ModelCapability.VISION], 4096, 25.0)
+        _upsert(settings.OLLAMA_EMBEDDING_MODEL, [], 8192, 2.0, priority=1)
 
     def register_model(self, model_def: ModelDef):
         self.models[model_def.id] = model_def
@@ -102,7 +91,13 @@ class ModelRouter:
             return settings.OLLAMA_CHAT_MODEL
 
     def select_model(self, task_type: TaskType, has_image: bool = False, has_visual_document: bool = False, required_context: int = 0, requires_tools: bool = False) -> str:
-        candidates = [m for m in self.registry.models.values() if m.available]
+        if task_type == TaskType.EMBEDDING:
+            return settings.OLLAMA_EMBEDDING_MODEL
+        # Never route generative tasks to embedding-only models
+        candidates = [
+            m for m in self.registry.models.values()
+            if m.available and m.id != settings.OLLAMA_EMBEDDING_MODEL
+        ]
 
         if has_image or has_visual_document:
             vision_candidates = [m for m in candidates if ModelCapability.VISION in m.capabilities]
@@ -134,8 +129,12 @@ class ModelRouter:
         failed_model = self.registry.get_model(failed_model_id)
         if not failed_model:
             return None
-            
-        candidates = [m for m in self.registry.models.values() if m.id != failed_model_id and m.available]
+
+        # Never fall back to an embedding-only model
+        candidates = [
+            m for m in self.registry.models.values()
+            if m.id != failed_model_id and m.id != settings.OLLAMA_EMBEDDING_MODEL and m.available
+        ]
         
         if ModelCapability.VISION in failed_model.capabilities:
             vision_candidates = [m for m in candidates if ModelCapability.VISION in m.capabilities]

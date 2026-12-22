@@ -1,8 +1,14 @@
-﻿import { fetchApi } from "./client";
+﻿import { ApiClient, fetchApi, getApiUrl } from "./client";
+
+export interface RegisterPayload {
+  username: string;
+  email: string;
+  password: string;
+}
 
 export const authClient = {
   login: (formData: URLSearchParams) =>
-    fetch(`${process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000"}/api/v1/auth/login`, {
+    fetch(`${getApiUrl()}/api/v1/auth/login`, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: formData.toString(),
@@ -15,16 +21,13 @@ export const authClient = {
       return res.json();
     }),
 
-  register: (data: any) =>
-    fetchApi("/api/v1/auth/register", {
-      method: "POST",
-      body: JSON.stringify(data),
-    }),
+  register: (data: RegisterPayload) =>
+    ApiClient.post("/api/v1/auth/register", data),
 
   me: () => fetchApi("/api/v1/auth/me"),
 
   logout: () =>
-    fetch(`${process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000"}/api/v1/auth/logout`, {
+    fetch(`${getApiUrl()}/api/v1/auth/logout`, {
       method: "POST",
       credentials: "include",
     }),

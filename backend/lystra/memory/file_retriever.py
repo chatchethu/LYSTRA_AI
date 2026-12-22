@@ -1,83 +1,134 @@
-
 import uuid
 import structlog
+from contextlib import asynccontextmanager
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from backend.db.session import get_session_factory
 from backend.db.models.file import File, FileChunk
 from backend.llm.gateway import LLMGateway
 
 logger = structlog.get_logger(__name__)
 
+_SUMMARY_WORDS = (
+    "summarize", "summary", "overview", "what is this file",
+    "explain this", "key points", "action items", "explain simply",
+)
+
+
 class FileRetriever:
     def __init__(self, llm_gateway: LLMGateway):
         self.llm = llm_gateway
 
-    async def search_files(self, user_id: str, query: str, limit: int = 5) -> list[dict]:
-        """
-        Embeds the user query and performs a semantic vector search across all of 
-        the users processed file chunks.
-        """
-        from backend.db.session import AsyncSessionLocal
+    @asynccontextmanager
+    async def _db_session(self):
+        """Use the loop-local session factory override if set, else shared AsyncSessionLocal."""
+        async with get_session_factory()() as db:
+            yield db
+
+    async def has_ready_files(self, user_id: str) -> bool:
+        """Fast DB check for whether the user has any ready uploaded documents."""
         try:
-            query_embedding = await self.llm.embed(query)
-            
-            async with AsyncSessionLocal() as db:
-                # Semantic search across file chunks belonging to this user
-                # We join File to ensure we only search files owned by the user and in "ready" status
-                # Phase 19 & 20: Hierarchical and Question-Aware Retrieval
-                # Instead of just flat vector distance, we extract a larger candidate pool
-                # and sort them by structural relevance and vector distance.
-                candidate_limit = limit * 3
-                
+            async with self._db_session() as db:
                 stmt = (
-                    select(FileChunk, File.filename)
-                    .join(File, FileChunk.file_id == File.id)
-                    .where(
-                        # Phase 43: Strict Semantic Index Security Access Boundary
-                        # The JOIN guarantees that pgvector applies the tenant separation BEFORE returning distances.
-                        File.user_id == uuid.UUID(str(user_id)),
-                        File.status == "ready"
-                    )
-                    .order_by(FileChunk.embedding.cosine_distance(query_embedding))
-                    .limit(candidate_limit)
+                    select(File.id)
+                    .where(File.user_id == uuid.UUID(str(user_id)), File.status == "ready")
+                    .limit(1)
                 )
-                
-                result = await db.execute(stmt)
-                rows = result.all()
-                
-                candidates = []
-                for chunk, filename in rows:
-                    # Reranking scoring factors (Phase 19 & 20)
-                    score = 0.0
-                    content_lower = chunk.content.lower()
-                    query_lower = query.lower()
-                    
-                    # Exact Entity Match Boost
-                    if any(word in content_lower for word in query_lower.split() if len(word) > 4):
-                        score += 0.2
-                        
-                    # Structural Boost (Table relevance, Section relevance)
-                    if "[TABLE]" in chunk.content or "Section:" in chunk.content or "Sheet:" in chunk.content:
-                        score += 0.15
-                        
-                    # Hierarchical Document Filtering
-                    # (In a full implementation, we group chunks by section_id and retrieve section summaries first)
-                    
-                    candidates.append({
-                        "filename": filename,
-                        "content": chunk.content,
-                        "chunk_index": chunk.chunk_index,
-                        "score": score
-                    })
-                
-                # Sort by our computed reranking score (higher is better)
-                # Note: cosine_distance is already factored in as they made the top candidate_limit pool
-                candidates.sort(key=lambda x: x["score"], reverse=True)
-                
-                # Return the top N chunks after structural reranking
-                return candidates[:limit]
+                return (await db.execute(stmt)).scalar_one_or_none() is not None
         except Exception as e:
-            # Phase 42: Sensitive Data Handling. Do NOT log raw chunks or document exceptions that may contain PI.
-            logger.error("file_retrieval_failed", error=str(e), user_id=user_id)
+            logger.warning("has_ready_files_check_failed", error=str(e), user_id=user_id)
+            return False
+
+    async def search_files(
+        self,
+        user_id: str,
+        query: str,
+        limit: int = 5,
+        file_ids: list[str] | None = None,
+    ) -> list[dict]:
+        """
+        Retrieve opening chunks for summary requests or top semantic matches via
+        nomic-embed-text + pgvector strictly within the explicitly attached file_ids.
+        """
+        if not file_ids:
             return []
 
+        parsed_file_ids: list[uuid.UUID] = []
+        for fid in file_ids:
+            try:
+                parsed_file_ids.append(uuid.UUID(str(fid)))
+            except ValueError:
+                continue
+        if not parsed_file_ids:
+            return []
+
+        try:
+            q_lower = (query or "").lower()
+            is_summary = any(w in q_lower for w in _SUMMARY_WORDS)
+
+            async with self._db_session() as db:
+                if is_summary:
+                    stmt = (
+                        select(FileChunk, File.filename)
+                        .join(File, FileChunk.file_id == File.id)
+                        .where(
+                            File.user_id == uuid.UUID(str(user_id)),
+                            File.status == "ready",
+                            File.id.in_(parsed_file_ids),
+                        )
+                        .order_by(File.created_at.desc(), FileChunk.chunk_index.asc())
+                        .limit(limit)
+                    )
+                    rows = (await db.execute(stmt)).all()
+                    return [
+                        {
+                            "filename": filename,
+                            "content": chunk.content,
+                            "chunk_index": chunk.chunk_index,
+                            "page": (chunk.metadata_ or {}).get("page", 1),
+                            "score": 1.0,
+                        }
+                        for chunk, filename in rows
+                    ]
+
+                query_embedding = await self.llm.embed(query)
+                candidate_limit = limit * 3
+                distance_col = FileChunk.embedding.cosine_distance(query_embedding).label("distance")
+                stmt = (
+                    select(FileChunk, File.filename, distance_col)
+                    .join(File, FileChunk.file_id == File.id)
+                    .where(
+                        File.user_id == uuid.UUID(str(user_id)),
+                        File.status == "ready",
+                        File.id.in_(parsed_file_ids),
+                        FileChunk.embedding.is_not(None),
+                    )
+                    .order_by(distance_col)
+                    .limit(candidate_limit)
+                )
+                rows = (await db.execute(stmt)).all()
+
+                candidates = []
+                for chunk, filename, distance in rows:
+                    # Preserve actual pgvector cosine similarity (1 - cosine_distance).
+                    base_similarity = max(0.0, min(1.0, 1.0 - float(distance))) if distance is not None else 0.0
+                    score = base_similarity
+                    content_lower = chunk.content.lower()
+                    if any(word in content_lower for word in q_lower.split() if len(word) > 4):
+                        score += 0.08
+                    if "[TABLE]" in chunk.content or "Section:" in chunk.content or "Sheet:" in chunk.content:
+                        score += 0.05
+                    candidates.append(
+                        {
+                            "filename": filename,
+                            "content": chunk.content,
+                            "chunk_index": chunk.chunk_index,
+                            "page": (chunk.metadata_ or {}).get("page", 1),
+                            "score": round(min(1.0, score), 4),
+                        }
+                    )
+
+                candidates.sort(key=lambda x: x["score"], reverse=True)
+                return candidates[:limit]
+        except Exception as e:
+            logger.error("file_retrieval_failed", error=str(e), user_id=user_id)
+            return []

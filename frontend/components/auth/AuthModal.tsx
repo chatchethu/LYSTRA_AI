@@ -8,6 +8,14 @@ interface AuthModalProps {
   message?: string;
 }
 
+interface AuthLoginResponse {
+  user: {
+    id: string;
+    email: string;
+    username: string;
+  };
+}
+
 export function AuthModal({ onClose, message = "Create an account to continue your conversation with LYSTRA AI." }: AuthModalProps) {
   const { login } = useAuth();
   const [isLogin, setIsLogin] = useState(true);
@@ -28,7 +36,7 @@ export function AuthModal({ onClose, message = "Create an account to continue yo
         formData.append('username', email);
         formData.append('password', password);
 
-        const data: any = await authClient.login(formData);
+        const data = (await authClient.login(formData)) as AuthLoginResponse;
         // Backend sets HttpOnly cookies — we just persist the user profile in context
         login(data.user);
         if (onClose) onClose();
@@ -41,12 +49,12 @@ export function AuthModal({ onClose, message = "Create an account to continue yo
         formData.append('username', email);
         formData.append('password', password);
 
-        const data: any = await authClient.login(formData);
+        const data = (await authClient.login(formData)) as AuthLoginResponse;
         login(data.user);
         if (onClose) onClose();
       }
-    } catch (err: any) {
-      setError(err.message || 'An error occurred');
+    } catch (err: unknown) {
+      setError(err instanceof Error && err.message ? err.message : 'An error occurred');
     } finally {
       setIsLoading(false);
     }

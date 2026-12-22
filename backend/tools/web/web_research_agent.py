@@ -3,8 +3,9 @@ Web Research Agent — LYSTRA Intelligence V2
 Phase 10 & 11: Multi-Step web research agent. 
 Breaks complex queries into multiple searches, cross-checks, and extracts facts.
 """
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 import json
+import re
 import asyncio
 import uuid
 import structlog
@@ -18,10 +19,11 @@ class WebResearchAgent:
     returning to the main conversational agent.
     """
     
-    def __init__(self, llm_gateway, model_router=None):
+    def __init__(self, llm_gateway, model_router=None, search_tool: Optional[WebSearchTool] = None):
         self.llm = llm_gateway
         self.model_router = model_router
-        self.search_tool = WebSearchTool()
+        self._owns_search_tool = search_tool is None
+        self.search_tool = search_tool if search_tool is not None else WebSearchTool()
         
     async def _generate_subqueries(self, query: str) -> List[str]:
         prompt = f"""You are an expert research assistant. 
@@ -36,19 +38,23 @@ Return ONLY a JSON array of strings:
         try:
             from backend.config import get_settings
             
-            # Fix #1: Route through the same model_router used elsewhere
             if self.model_router and hasattr(self.model_router, "select_model"):
-                model = await self.model_router.select_model(task="subquery_generation")
+                from backend.llm.model_router import TaskType
+                model = self.model_router.select_model(TaskType.RESEARCH)
             elif self.model_router and hasattr(self.model_router, "get_model"):
                 from backend.llm.model_router import TaskType
-                model = self.model_router.get_model(TaskType.REASONING)
+                model = self.model_router.get_model(TaskType.RESEARCH)
             else:
                 model = get_settings().OLLAMA_CHAT_MODEL
                 
             messages = [{"role": "user", "content": prompt}]
-            response = await self.llm.chat(messages=messages, model=model, format="json")
-            # Parse it out
-            data = json.loads(response)
+            response = await asyncio.wait_for(
+                self.llm.chat(messages=messages, model=model, format="json"),
+                timeout=25.0,
+            )
+            cleaned = re.sub(r"^```(?:json)?\s*", "", (response or "").strip())
+            cleaned = re.sub(r"\s*```$", "", cleaned)
+            data = json.loads(cleaned)
             
             # If the model returned an object with a key instead of a raw array:
             if isinstance(data, dict):
@@ -84,20 +90,22 @@ Return ONLY a JSON array of strings:
         """
         logger.info("deep_research_started", query=query)
         
-        await self._safe_stream(stream_callback, "*(Planning research strategy...)*\n\n")
+        await self._safe_stream(stream_callback, "Planning research strategy...")
             
         subqueries = await self._generate_subqueries(query)
         logger.info("deep_research_subqueries", subqueries=subqueries)
         
         all_sources = []
+        all_sites = []
+        seen_site_urls = set()
         fact_base = []
         
         async def run_step(i, sq):
-            await self._safe_stream(stream_callback, f"*(Researching step {i+1}/{len(subqueries)}: {sq}...)*\n\n")
+            await self._safe_stream(stream_callback, f"Researching ({i+1}/{len(subqueries)}): {sq}...")
             
             logger.info("deep_research_step", step=i+1, subquery=sq)
             
-            # Fix #5: No timeouts on search calls
+            # Fix #5: Bounded timeout on search calls
             res = await asyncio.wait_for(
                 self.search_tool.execute(
                     user_id=user_id, 
@@ -106,15 +114,22 @@ Return ONLY a JSON array of strings:
                     llm=self.llm,
                     model_router=self.model_router
                 ),
-                timeout=500.0
+                timeout=45.0
             )
             return i, sq, res
             
-        # Fix #2: asyncio.gather with return_exceptions=True
-        results = await asyncio.gather(
-            *(run_step(i, sq) for i, sq in enumerate(subqueries)),
-            return_exceptions=True
-        )
+        # Bounded overall gather timeout so parallel research steps never hang indefinitely
+        try:
+            results = await asyncio.wait_for(
+                asyncio.gather(
+                    *(run_step(i, sq) for i, sq in enumerate(subqueries)),
+                    return_exceptions=True
+                ),
+                timeout=75.0,
+            )
+        except asyncio.TimeoutError:
+            logger.warning("deep_research_gather_timed_out", query=query)
+            results = []
         
         # Process successful results
         successes = [r for r in results if not isinstance(r, Exception)]
@@ -129,13 +144,18 @@ Return ONLY a JSON array of strings:
                     # Fix #3: Unsafe dict indexing
                     src["source_id"] = f"s{i+1}_{src.get('source_id', uuid.uuid4().hex[:8])}"
                 all_sources.extend(data["sources"])
+                for site in data.get("sites") or []:
+                    u = site.get("url") if isinstance(site, dict) else None
+                    if u and u not in seen_site_urls:
+                        seen_site_urls.add(u)
+                        all_sites.append(site)
                 fact_base.append(f"--- Evidence for: {sq} ---\n{data.get('formatted', '')}")
             else:
                 logger.warning("deep_research_subquery_failed", subquery=sq, step=i+1)
                 
         logger.info("deep_research_complete", total_sources=len(all_sources))
         
-        await self._safe_stream(stream_callback, "*(Compiling final report...)*\n\n")
+        await self._safe_stream(stream_callback, "Compiling final report...")
         
         # Deduplicate sources by URL
         unique_sources = {s["url"]: s for s in all_sources if "url" in s}.values()
@@ -144,5 +164,10 @@ Return ONLY a JSON array of strings:
         return {
             "evidence": compiled_evidence,
             "sources": list(unique_sources),
+            "sites": all_sites,
             "status": "complete"
         }
+
+    async def aclose(self) -> None:
+        if self._owns_search_tool and self.search_tool and hasattr(self.search_tool, "aclose"):
+            await self.search_tool.aclose()

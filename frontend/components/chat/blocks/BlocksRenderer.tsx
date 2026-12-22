@@ -1,10 +1,26 @@
 import React, { memo } from "react";
 import { NovaBlock } from "@/store/chatStore";
-import { SourceList } from "./SourceList";
+import { SourceList, type SourceItemData } from "./SourceList";
 import { AgentStatus, ToolExecution } from "./ToolExecution";
 import { PlanUI } from "./PlanUI";
 import { ApprovalUI } from "./ApprovalUI";
 import { MediaBlock } from "./MediaBlock";
+
+interface BlockDataPayload {
+  approval_id?: string;
+  id?: string;
+  fileType?: "image" | "pdf" | "code" | "file";
+  url?: string;
+  name?: string;
+  size?: string;
+  action?: string;
+  reason?: string;
+  status?: string;
+  items?: SourceItemData[];
+  text?: string;
+  result_summary?: string;
+  steps?: { title: string; status: "pending" | "active" | "completed" }[];
+}
 
 interface BlocksRendererProps {
   blocks: NovaBlock[];
@@ -18,7 +34,7 @@ export const BlocksRenderer = memo(function BlocksRenderer({ blocks }: BlocksRen
       {blocks.map((block, idx) => {
         // Skip text/markdown blocks as they are handled by the main MarkdownRenderer
         if (block.type === "text" || block.type === "markdown") return null;
-        const blockData: any = "data" in block ? block.data : block;
+        const blockData = ("data" in block ? block.data : block) as BlockDataPayload | undefined;
 
         switch (block.type) {
           case "image":
@@ -36,9 +52,10 @@ export const BlocksRenderer = memo(function BlocksRenderer({ blocks }: BlocksRen
             return (
               <ApprovalUI
                 key={idx}
+                approvalId={blockData?.approval_id || blockData?.id}
                 action={blockData?.action || "Unknown action"}
                 reason={blockData?.reason || "No reason provided"}
-                status={blockData?.status || "pending"}
+                status={(blockData?.status as "pending" | "approved" | "rejected") || "pending"}
               />
             );
           case "sources":
@@ -57,15 +74,7 @@ export const BlocksRenderer = memo(function BlocksRenderer({ blocks }: BlocksRen
           case "plan":
             return <PlanUI key={idx} steps={blockData?.steps || []} />;
           default:
-            // Fallback for unknown blocks (for debug, optionally hide in production)
-            return (
-              <div key={idx} className="p-3 rounded-lg bg-surface border border-border text-sm max-w-md hidden">
-                <div className="text-text-secondary font-mono text-xs uppercase mb-2 tracking-wider">{block.type}</div>
-                <pre className="overflow-x-auto p-2 bg-background rounded custom-scrollbar text-text-primary text-[10px]">
-                  <code>{JSON.stringify(blockData, null, 2)}</code>
-                </pre>
-              </div>
-            );
+            return null;
         }
       })}
     </div>

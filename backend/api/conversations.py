@@ -61,13 +61,13 @@ async def archive_conversation(
     conv = await conversation.get(db, id=id, user_id=current_user.id)
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
-    await conversation.archive(db, id=id)
+    await conversation.archive(db, id=id, user_id=current_user.id)
     return None
 
 @router.get("/{id}/messages", response_model=List[MessageResponse])
 async def get_messages(
     id: UUID,
-    limit: int = Query(100, ge=1),
+    limit: int = Query(100, ge=1, le=100),
     db: AsyncSession = Depends(get_db_session),
     current_user: User = Depends(get_current_user)
 ):

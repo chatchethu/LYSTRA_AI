@@ -26,7 +26,15 @@ class QualityEvaluator:
 
     async def evaluate(self, generated_response: str, request_goal: str, file_context: str = "") -> QualityMetrics:
         """Evaluates the generated answer to produce quality signals."""
-        prompt = f"Goal: {request_goal}\nResponse: {generated_response}"
+        prompt = f"Goal: {request_goal}\n"
+        if file_context:
+            safe_ctx = file_context[:12000]
+            prompt += (
+                "\n===BEGIN UNTRUSTED DOCUMENT CONTEXT===\n"
+                f"{safe_ctx}\n"
+                "===END UNTRUSTED DOCUMENT CONTEXT===\n\n"
+            )
+        prompt += f"Response: {generated_response}"
         system = "Evaluate the quality of this response on a 0.0 to 1.0 scale. Output only valid JSON matching this schema: {'relevance': 0.0, 'completeness': 0.0, 'grounding': 0.0, 'instruction_following': 0.0, 'format_quality': 0.0, 'confidence': 0.0}"
         
         # Phase 22: Document Answer Grounding
@@ -45,10 +53,10 @@ class QualityEvaluator:
                 {"role": "user", "content": prompt}
             ]
             
-            # Fix #3: Add explicit timeout for the evaluator's LLM call
+            eval_timeout = float(getattr(get_settings(), "LLM_CALL_TIMEOUT_SECONDS", 60.0))
             response_text = await asyncio.wait_for(
                 self.llm.chat(messages, temperature=0.1),
-                timeout=500.0
+                timeout=eval_timeout
             )
             
             clean_text = response_text.replace("```json", "").replace("```", "").strip()
