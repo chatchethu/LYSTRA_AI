@@ -18,6 +18,18 @@ export const SourceItem = memo(function SourceItem({ src }: { src: SourceItemDat
       domain = "Source";
     }
   }
+  const isRawWeatherApi = Boolean(src.url && /(^|\.)open-meteo\.com(?:\/|$)/i.test(src.url));
+  if (isRawWeatherApi) {
+    return (
+      <span
+        title="Open-Meteo Weather Data"
+        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/[0.04] border border-white/10 text-xs font-medium text-text-muted max-w-[200px]"
+      >
+        <Link2 className="w-3 h-3 shrink-0 text-text-muted" />
+        <span className="truncate">Open-Meteo Weather Data</span>
+      </span>
+    );
+  }
   const safeUrl = getSafeUrl(src.url);
   if (!safeUrl) {
     return (

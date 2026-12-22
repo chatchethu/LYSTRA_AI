@@ -70,6 +70,7 @@ class OllamaProvider(LLMProvider):
 
     async def chat(self, messages: list[dict], model: str | None = None, **kwargs) -> str:
         model = model or settings.OLLAMA_CHAT_MODEL
+        think = kwargs.pop("think", False if model.lower().startswith("qwen3") else None)
         options = self._build_options(kwargs)
         full_messages = self._build_messages(messages)
 
@@ -78,7 +79,7 @@ class OllamaProvider(LLMProvider):
             "messages": full_messages,
             "stream": False,
             "keep_alive": "30m",
-            **({"think": False} if model.lower().startswith("qwen3") else {}),
+            **({"think": think} if think is not None else {}),
             **({"options": options} if options else {}),
         }
         
@@ -118,6 +119,7 @@ class OllamaProvider(LLMProvider):
           - {"type": "done"}
         """
         model = model or settings.OLLAMA_CHAT_MODEL
+        think = kwargs.pop("think", False if model.lower().startswith("qwen3") else None)
         options = self._build_options(kwargs)
         full_messages = self._build_messages(messages)
 
@@ -127,7 +129,7 @@ class OllamaProvider(LLMProvider):
             "tools": tools,
             "stream": True,
             "keep_alive": "30m",
-            **({"think": False} if model.lower().startswith("qwen3") else {}),
+            **({"think": think} if think is not None else {}),
             **({"options": options} if options else {}),
         }
 
@@ -184,6 +186,7 @@ class OllamaProvider(LLMProvider):
         self, messages: list[dict], model: str | None = None, **kwargs
     ) -> AsyncGenerator[str, None]:
         model = model or settings.OLLAMA_CHAT_MODEL
+        think = kwargs.pop("think", False if model.lower().startswith("qwen3") else None)
         options = self._build_options(kwargs)
         full_messages = self._build_messages(messages)
 
@@ -192,7 +195,7 @@ class OllamaProvider(LLMProvider):
             "messages": full_messages,
             "stream": True,
             "keep_alive": "30m",
-            **({"think": False} if model.lower().startswith("qwen3") else {}),
+            **({"think": think} if think is not None else {}),
             **({"options": options} if options else {}),
         }
 
@@ -210,6 +213,14 @@ class OllamaProvider(LLMProvider):
                 async with client.stream(
                     "POST", f"{self.base_url}/api/chat", json=payload
                 ) as response:
+                    if response.status_code >= 400:
+                        err_body = (await response.aread()).decode("utf-8", errors="replace")[:500]
+                        logger.warning(
+                            "ollama_stream_http_error",
+                            model=model,
+                            status=response.status_code,
+                            body=err_body,
+                        )
                     response.raise_for_status()
                     async for line in response.aiter_lines():
                         if not line.strip():

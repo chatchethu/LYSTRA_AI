@@ -192,6 +192,24 @@ export const useChatStore = create<ChatState>((set) => ({
           }
           break;
         }
+        case "images": {
+          const images = Array.isArray(payload.images) ? payload.images : [];
+          if (images.length > 0) {
+            const withoutImages = (updatedMsg.blocks || []).filter(b => b.type !== "images");
+            const sourceIdx = withoutImages.findIndex(b => b.type === "sources");
+            const imageBlock = { type: "images", data: { items: images } } as NovaBlock;
+            if (sourceIdx === -1) {
+              updatedMsg.blocks = [...withoutImages, imageBlock];
+            } else {
+              updatedMsg.blocks = [
+                ...withoutImages.slice(0, sourceIdx),
+                imageBlock,
+                ...withoutImages.slice(sourceIdx),
+              ];
+            }
+          }
+          break;
+        }
         case "message.completed":
           // Backend sends final content here too
           if (typeof payload.content === "string" && payload.content && !updatedMsg.content) {

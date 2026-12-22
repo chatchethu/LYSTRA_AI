@@ -185,6 +185,7 @@ async def _process_chat_async(chat_request_dict: dict, user_id: str, conversatio
                 # Real execution via stream
                 final_response = ""
                 collected_sources: list[dict] = []
+                collected_images: list[dict] = []
                 async for chunk in execution_manager.execute_stream(
                     user_id=user_id,
                     user_message=chat_message,
@@ -245,6 +246,22 @@ async def _process_chat_async(chat_request_dict: dict, user_id: str, conversatio
                                 })
                         except Exception:
                             pass
+                    elif event_type_val == "images" and text_delta:
+                        try:
+                            imgs_payload = json.loads(text_delta) if isinstance(text_delta, str) else text_delta
+                            if isinstance(imgs_payload, list) and imgs_payload:
+                                seen_img_urls = {i.get("imageUrl") for i in collected_images if isinstance(i, dict)}
+                                for img in imgs_payload:
+                                    if isinstance(img, dict) and img.get("imageUrl") and img["imageUrl"] not in seen_img_urls:
+                                        seen_img_urls.add(img["imageUrl"])
+                                        collected_images.append(img)
+                                await _xadd_bounded(r, stream_key, {
+                                    "event_type": "images",
+                                    "payload": json.dumps({"images": collected_images}),
+                                    "request_id": request_id
+                                })
+                        except Exception:
+                            pass
                     elif event_type_val == "error":
                         raise RuntimeError(text_delta or "LLM generation failed")
                 
@@ -260,11 +277,11 @@ async def _process_chat_async(chat_request_dict: dict, user_id: str, conversatio
                     from backend.security.scanner import SecretScanner
                     from backend.lystra.generation.output_sanitizer import sanitize_output_text
                     final_response = sanitize_output_text(SecretScanner.sanitize(final_response))
-                    persisted_blocks = (
-                        [{"type": "sources", "data": {"items": collected_sources}}]
-                        if collected_sources
-                        else []
-                    )
+                    persisted_blocks = []
+                    if collected_images:
+                        persisted_blocks.append({"type": "images", "data": {"items": collected_images}})
+                    if collected_sources:
+                        persisted_blocks.append({"type": "sources", "data": {"items": collected_sources}})
                     asst_msg = MessageCreate(
                         role="assistant",
                         content=final_response,

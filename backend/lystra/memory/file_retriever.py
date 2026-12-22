@@ -1,4 +1,5 @@
 import uuid
+from pathlib import Path
 import structlog
 from contextlib import asynccontextmanager
 from sqlalchemy import select
@@ -37,6 +38,45 @@ class FileRetriever:
         except Exception as e:
             logger.warning("has_ready_files_check_failed", error=str(e), user_id=user_id)
             return False
+
+    async def get_attached_image_paths(self, user_id: str, file_ids: list[str] | None = None) -> list[str]:
+        """Return only ready image paths explicitly attached to this turn."""
+        if not file_ids:
+            return []
+        parsed_file_ids: list[uuid.UUID] = []
+        for fid in file_ids:
+            try:
+                parsed_file_ids.append(uuid.UUID(str(fid)))
+            except ValueError:
+                continue
+        if not parsed_file_ids:
+            return []
+
+        try:
+            async with self._db_session() as db:
+                stmt = (
+                    select(File)
+                    .where(
+                        File.user_id == uuid.UUID(str(user_id)),
+                        File.status == "ready",
+                        File.id.in_(parsed_file_ids),
+                    )
+                )
+                rows = (await db.execute(stmt)).scalars().all()
+                paths: list[str] = []
+                for file in rows:
+                    if not (file.mime_type or "").lower().startswith("image/"):
+                        continue
+                    storage_key = str(file.storage_key or "")
+                    if not storage_key.startswith("local://"):
+                        continue
+                    path = Path(storage_key.removeprefix("local://")).resolve()
+                    if path.is_file():
+                        paths.append(str(path))
+                return paths
+        except Exception as e:
+            logger.warning("attached_image_lookup_failed", error=str(e), user_id=user_id)
+            return []
 
     async def search_files(
         self,

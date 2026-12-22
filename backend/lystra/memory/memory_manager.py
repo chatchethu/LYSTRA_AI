@@ -492,7 +492,12 @@ class MemoryManager:
                     logger.warning("organic_memory_add_blocked", user_id=user_id, reason=str(pii_err))
 
     async def get_contextual_prompt_injection(
-        self, user_id: str, current_request: str, understanding=None, verified_name: str = ""
+        self,
+        user_id: str,
+        current_request: str,
+        understanding=None,
+        verified_name: str = "",
+        needs_memory: bool = False,
     ) -> str:
         """
         Phase 10-12: Retrieves relevant memories and formats them for natural personalization.
@@ -501,7 +506,12 @@ class MemoryManager:
         stated preferred names (IDENTITY_NAME); only deduplicates non-explicit IDENTITY_NAME
         entries that exactly match verified_name.
         """
-        relevant_memories = await self.retriever.retrieve_useful_context(user_id, current_request, understanding)
+        relevant_memories = await self.retriever.retrieve_useful_context(
+            user_id,
+            current_request,
+            understanding,
+            needs_memory=needs_memory,
+        )
 
         if verified_name:
             # Preserve IDENTITY facts (role, city, etc.) and explicitly stated preferred names;

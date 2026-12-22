@@ -27,10 +27,19 @@ class ModelRouter:
                  available_models: List[str], 
                  default_model: Optional[str] = None,
                  capability_map: Optional[Dict[str, Dict[str, Any]]] = None):
-        self.available_models = available_models
+        vision_model = get_settings().OLLAMA_VISION_MODEL
+        self.available_models = list(dict.fromkeys([
+            *available_models,
+            *( [vision_model] if vision_model else [] ),
+        ]))
         # Fallback to configured model if none is provided
         self.default_model = default_model or get_settings().OLLAMA_CHAT_MODEL
-        self.capability_map = capability_map or DEFAULT_CAPABILITY_MAP
+        self.capability_map = dict(capability_map or DEFAULT_CAPABILITY_MAP)
+        if vision_model:
+            self.capability_map.setdefault(
+                vision_model,
+                {"vision": True, "tools": False, "role": "vision"},
+            )
 
         # Fix #8: Validate that the router has at least one valid model.
         if not self.available_models and not self.default_model:

@@ -5,6 +5,7 @@ import { AgentStatus, ToolExecution } from "./ToolExecution";
 import { PlanUI } from "./PlanUI";
 import { ApprovalUI } from "./ApprovalUI";
 import { MediaBlock } from "./MediaBlock";
+import { ImageCarousel, type ImageCarouselItem } from "./ImageCarousel";
 
 interface BlockDataPayload {
   approval_id?: string;
@@ -16,7 +17,8 @@ interface BlockDataPayload {
   action?: string;
   reason?: string;
   status?: string;
-  items?: SourceItemData[];
+  items?: (SourceItemData | ImageCarouselItem)[];
+  images?: ImageCarouselItem[];
   text?: string;
   result_summary?: string;
   steps?: { title: string; status: "pending" | "active" | "completed" }[];
@@ -58,8 +60,15 @@ export const BlocksRenderer = memo(function BlocksRenderer({ blocks }: BlocksRen
                 status={(blockData?.status as "pending" | "approved" | "rejected") || "pending"}
               />
             );
+          case "images":
+            return (
+              <ImageCarousel
+                key={idx}
+                images={(blockData?.items || blockData?.images || []) as ImageCarouselItem[]}
+              />
+            );
           case "sources":
-            return <SourceList key={idx} sources={blockData?.items || []} />;
+            return <SourceList key={idx} sources={(blockData?.items || []) as SourceItemData[]} />;
           case "status":
             return <AgentStatus key={idx} status={blockData?.text || ""} />;
           case "tool":

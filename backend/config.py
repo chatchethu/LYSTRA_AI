@@ -45,7 +45,7 @@ class Settings(BaseSettings):
     OLLAMA_CHAT_MODEL: str = "qwen3:4b"
     FALLBACK_CHAT_MODEL: str = "qwen3:4b"
     OLLAMA_CODE_MODEL: str = "qwen3:4b"
-    OLLAMA_VISION_MODEL: str = "qwen3:4b"
+    OLLAMA_VISION_MODEL: str = "qwen2.5vl:3b"
     OLLAMA_EMBEDDING_MODEL: str = "nomic-embed-text:latest"
     SEMANTIC_ANALYSIS_TIMEOUT_S: float = 30.0
     # LLM gateway per-call timeout and total deadline (used by lystra/llm_gateway.py)
@@ -158,4 +158,3 @@ def get_settings() -> Settings:
             warnings.warn("APP_ENV is production but MEMORY_ENCRYPTION_KEY is empty.", RuntimeWarning, stacklevel=2)
 
     return settings
-

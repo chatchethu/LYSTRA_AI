@@ -40,6 +40,99 @@ def test_semantic_analyzer_does_not_treat_short_queries_as_greetings():
     assert sa._fast_classify("hello") is not None
 
 
+def test_acknowledgments_cannot_inherit_previous_topic():
+    from backend.lystra.orchestration.execution_manager import ExecutionManager
+    from backend.lystra.understanding.semantic_analyzer import SemanticAnalyzer
+
+    assert ExecutionManager._is_acknowledgment_message("Ok thanku") is True
+    assert ExecutionManager._is_acknowledgment_message("thanku lystra") is True
+    assert ExecutionManager._is_acknowledgment_message("okay") is True
+    assert ExecutionManager._is_acknowledgment_message("ok tell me") is False
+    assert ExecutionManager._is_acknowledgment_message("weather today") is False
+
+    analyzer = SemanticAnalyzer.__new__(SemanticAnalyzer)
+    assert analyzer._fast_classify("Ok thanku") is not None
+
+
+def test_standalone_short_questions_do_not_inherit_previous_topic():
+    from backend.lystra.orchestration.execution_manager import ExecutionManager
+
+    assert ExecutionManager._is_dependent_short_followup("do you understand short forms") is False
+    assert ExecutionManager._is_dependent_short_followup("tell me more") is True
+    assert ExecutionManager._is_dependent_short_followup("what about that") is True
+
+
+def test_attached_image_analysis_cannot_route_to_web_search():
+    from types import SimpleNamespace
+    from backend.lystra.orchestration.execution_manager import ExecutionManager
+
+    class FakeLLM:
+        async def chat(self, *args, **kwargs):
+            return '{"search_mode":"visual_entities","web_query":"image analysis","visual_queries":["image analysis"],"needs_memory":false}'
+
+    manager = ExecutionManager.__new__(ExecutionManager)
+    manager.llm = FakeLLM()
+    manager.memory_manager = SimpleNamespace(
+        retriever=SimpleNamespace(_is_recall_self_query=lambda _message: False)
+    )
+    route = asyncio.run(
+        manager._select_tool_isolated(
+            "can you analyze this image",
+            [],
+            "",
+            "Asia/Kolkata",
+            "qwen3:4b",
+            has_attachments=True,
+        )
+    )
+    assert route["tool_calls"] == []
+    assert route["search_mode"] == "none"
+
+
+def test_canonical_router_contract_maps_profile_gate_and_search_type():
+    from types import SimpleNamespace
+    from backend.lystra.orchestration.execution_manager import ExecutionManager
+
+    class FakeLLM:
+        async def chat(self, *args, **kwargs):
+            return (
+                '{"resolved_intent":"Find official transfer instructions",'
+                '"search_type":"general","web_query":"bank transfer official help",'
+                '"visual_targets":[],"requires_user_profile":false}'
+            )
+
+    manager = ExecutionManager.__new__(ExecutionManager)
+    manager.llm = FakeLLM()
+    manager.memory_manager = SimpleNamespace(
+        retriever=SimpleNamespace(_is_recall_self_query=lambda _message: False)
+    )
+    route = asyncio.run(
+        manager._select_tool_isolated(
+            "How do I make a bank transfer?", [], "", "Asia/Kolkata", "qwen3:4b"
+        )
+    )
+    assert route["router_intent"] == "Find official transfer instructions"
+    assert route["search_mode"] == "general"
+    assert route["requires_user_profile"] is False
+    assert route["needs_search"] is True
+
+
+def test_clean_dialogue_history_excludes_ephemeral_roles_and_empty_turns():
+    from backend.lystra.orchestration.execution_manager import ExecutionManager
+
+    clean = ExecutionManager._clean_dialogue_history([
+        {"role": "system", "content": "internal policy"},
+        {"role": "tool", "content": "raw API output"},
+        {"role": "user", "content": "  hello  "},
+        {"role": "assistant", "content": "hi"},
+        {"role": "assistant", "content": "   "},
+    ])
+    assert clean == [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "hi"},
+    ]
+
+
 def test_tool_router_handles_enum_intent_values():
     from backend.tools.tool_router import ToolRouter
 
@@ -290,6 +383,17 @@ def test_blocked_login_wall_domains_filter():
         assert _is_blocked_domain(url) is False, f"Expected allowed: {url}"
 
 
+def test_web_search_source_quality_gate_is_category_independent():
+    from backend.tools.web.web_search import _is_usable_source
+
+    assert _is_usable_source({"url": "https://example.com/article", "domain": "example.com"}) is True
+    assert _is_usable_source({"url": "https://www.facebook.com/post", "domain": "facebook.com"}) is False
+    assert _is_usable_source({"url": "https://viacation.com/dubai", "domain": "viacation.com"}) is False
+    assert _is_usable_source({"url": "ftp://example.com/file", "domain": "example.com"}) is False
+    assert _is_usable_source({"url": "https://example.com/article", "domain": "example.com"}, travel=True) is False
+    assert _is_usable_source({"url": "https://visitdubai.com/en/places-to-visit", "domain": "visitdubai.com"}, travel=True) is True
+
+
 def test_memory_recall_typo_and_ranker_bypass():
     from backend.lystra.memory.memory_retriever import MemoryRetriever
     from backend.lystra.memory.schemas import MemoryObject, MemoryStatus, MemorySource, MemoryType
@@ -326,18 +430,16 @@ def test_memory_recall_typo_and_ranker_bypass():
     retriever.ranker = ranker
 
     for q in (
-        "what you now about me",
         "what do you know about me",
-        "do you now my name",
         "who am i",
-        "tell me about myself",
+        "show me my profile",
     ):
         assert retriever._is_recall_self_query(q) is True, f"Expected recall=True: {q}"
 
-    for q in ("what is the price of milk", "weather today", "write a python script"):
+    for q in ("what you now about me", "what is the price of milk", "weather today", "write a python script"):
         assert retriever._is_recall_self_query(q) is False, f"Expected recall=False: {q}"
 
-    results = asyncio.run(retriever.retrieve_useful_context("u1", "what you now about me"))
+    results = asyncio.run(retriever.retrieve_useful_context("u1", "what do you know about me"))
     assert len(results) == 1
     assert ranker.calls == 0
 
@@ -442,5 +544,101 @@ def test_memory_consolidation_preserves_explicit_and_blocks_pii():
     assert store_pii.superseded == []
 
 
+def test_memory_on_demand_gate_blocks_games_and_general_chat():
+    from backend.lystra.memory.memory_retriever import MemoryRetriever
+
+    class FailingStorage:
+        async def has_active_memories(self, user_id):
+            raise AssertionError("Should not touch DB when memory is gated out!")
+
+        async def fetch_active_memories(self, user_id):
+            raise AssertionError("Should not fetch DB when memory is gated out!")
+
+    retriever = MemoryRetriever(llm_gateway=None, storage_backend=FailingStorage())
+
+    for blocked in (
+        "let's play a game",
+        "let's play truth or dare",
+        "tell me a joke",
+        "what is the meaning of curiosity",
+        "explain python decorators",
+        "hi",
+        "i will ask you",
+    ):
+        assert retriever.should_inject_memory(blocked) is False, f"Expected gated out: {blocked}"
+        assert asyncio.run(retriever.retrieve_useful_context("u1", blocked)) == []
+
+    assert retriever.should_inject_memory("what do you know about me") is True
+    assert retriever.should_inject_memory("review my resume") is False
+    assert retriever.should_inject_memory("review my resume", needs_memory=True) is True
+    assert retriever.should_inject_memory("weather near me", needs_memory=True) is True
 
 
+def test_travel_search_filters_low_signal_sources():
+    from backend.tools.web.web_search import _is_travel_query, _is_usable_travel_source
+
+    assert _is_travel_query(["best hotel and restaurants in Dubai"]) is True
+    assert _is_usable_travel_source({"domain": "booking.com"}) is True
+    assert _is_usable_travel_source({"domain": "visitdubai.com"}) is True
+    assert _is_usable_travel_source({"domain": "viacation.com"}) is False
+    assert _is_usable_travel_source({"domain": "travalot.com"}) is False
+
+
+def test_image_results_filter_enforces_https_and_blocks_bad_domains():
+    from backend.tools.web.web_search import filter_valid_image_results
+
+    raw_items = [
+        {
+            "title": "Trinity College Dublin",
+            "imageUrl": "https://www.tcd.ie/images/campus.jpg",
+            "link": "https://www.tcd.ie",
+            "source": "tcd.ie",
+        },
+        {
+            "title": "HTTP insecure image",
+            "imageUrl": "http://example.com/insecure.jpg",
+            "link": "http://example.com",
+        },
+        {
+            "title": "SVG vector logo",
+            "imageUrl": "https://example.com/logo.svg",
+            "link": "https://example.com",
+        },
+        {
+            "title": "Facebook CDN image",
+            "imageUrl": "https://lookaside.fbsbx.com/photo.jpg",
+            "link": "https://facebook.com",
+        },
+        {
+            "title": "Instagram image",
+            "imageUrl": "https://cdn.instagram.com/pic.jpg",
+            "link": "https://instagram.com",
+        },
+        {
+            "title": "TikTok image",
+            "imageUrl": "https://p16.tiktok.com/pic.jpg",
+            "link": "https://tiktok.com",
+        },
+        {
+            "title": "Duplicate Trinity image",
+            "imageUrl": "https://www.tcd.ie/images/campus.jpg",
+            "link": "https://www.tcd.ie",
+        },
+        {
+            "title": "University College Dublin",
+            "image": "https://www.ucd.ie/images/campus.png",
+            "sourceUrl": "https://www.ucd.ie",
+        },
+        {
+            "title": "Third capped item",
+            "imageUrl": "https://www.nuigalway.ie/quad.jpg",
+            "link": "https://www.nuigalway.ie",
+        },
+    ]
+
+    filtered = filter_valid_image_results(raw_items, limit=2)
+    assert len(filtered) == 2
+    assert filtered[0]["imageUrl"] == "https://www.tcd.ie/images/campus.jpg"
+    assert filtered[0]["source"] == "tcd.ie"
+    assert filtered[1]["imageUrl"] == "https://www.ucd.ie/images/campus.png"
+    assert filtered[1]["source"] == "ucd.ie"

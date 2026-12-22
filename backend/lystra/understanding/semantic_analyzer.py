@@ -108,7 +108,7 @@ Only output the JSON object. No markdown fences, no prose."""
             "hey hi", "hi there", "hello there", "hey there",
             "good morning", "good afternoon", "good evening", "morning",
             "evening", "how are you", "thanks", "thank you", "thx", "ok", "okay",
-            "cool", "got it", "bye", "goodbye",
+            "cool", "got it", "bye", "goodbye", "thanku", "thankyou", "ok thanku", "okay thank you",
         }
         greeting_tokens = {"hi", "hey", "hello", "hola", "yo", "gm", "howdy", "sup", "ok", "thanks", "thx"}
         if lower in greetings or (

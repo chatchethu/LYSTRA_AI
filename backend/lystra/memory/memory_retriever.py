@@ -8,23 +8,15 @@ import structlog
 logger = structlog.get_logger(__name__)
 
 _RECALL_SELF_PATTERNS = (
-    re.compile(r"\bwhat\s+(?:all\s+)?(?:do|can)\s+you\s+(?:remember|recall|k?now)\b"),
-    re.compile(r"\bwhat\s+you\s+(?:remember|recall|k?now)\s+about\s+me\b"),
-    re.compile(r"\b(?:do|can)\s+you\s+(?:remember|recall|k?now)\s+(?:me|my\b|what\b|where\b|who\b|anything\b)"),
-    re.compile(r"\bwhat\s+(?:did|have)\s+i\s+(?:tell|told)\s+you\b"),
+    re.compile(r"\bwhat\s+do\s+you\s+know\s+about\s+me\b"),
     re.compile(r"\bwho\s+am\s+i\b"),
-    re.compile(r"\b(?:what(?:'s|\s+is)|show(?:\s+me)?|tell\s+me)\s+my\s+profile\b"),
-    re.compile(r"\bhow\s+well\s+do\s+you\s+k?now\s+me\b"),
-    re.compile(r"\btell\s+me\s+(?:what\s+you\s+k?now\s+)?about\s+(?:me|myself)\b"),
-    re.compile(r"\bwhat\s+do\s+you\s+have\s+on\s+me\b"),
-    re.compile(r"\b(?:list|show(?:\s+me)?|what\s+are)\s+my\s+memories\b"),
-    re.compile(r"\babout\s+(?:me|myself)\b"),
+    re.compile(r"\bmy\s+profile\b"),
 )
 
 
 class MemoryRetriever:
     """
-    Phase 12: Memory Retrieval execution layer.
+    Phase 12: Memory Retrieval execution layer with On-Demand Memory Gating.
     """
     def __init__(self, llm_gateway, storage_backend):
         self.llm = llm_gateway
@@ -37,11 +29,10 @@ class MemoryRetriever:
             return False
         return any(pattern.search(lower) for pattern in _RECALL_SELF_PATTERNS)
 
-    async def _decide_memory_required(self, request: str, understanding=None) -> bool:
+    def should_inject_memory(self, request: str, understanding=None, needs_memory: bool = False) -> bool:
         """
-        Decide whether to retrieve personal memory using semantic intent (no hardcoded word lists
-        or word-count cutoffs). Non-greeting queries are embedded via nomic-embed-text and filtered
-        naturally by cosine similarity threshold (>= 0.55).
+        On-Demand Memory Gate. The semantic router owns the general decision;
+        this method only preserves the tiny explicit self-recall safety net.
         """
         cleaned = (request or "").strip()
         if not cleaned:
@@ -50,20 +41,25 @@ class MemoryRetriever:
         if self._is_recall_self_query(cleaned):
             return True
 
-        if understanding is not None:
-            intent_obj = getattr(understanding, "intent", None)
-            sec = str(getattr(intent_obj, "secondary", "") or "").lower()
-            if sec in {"greeting", "farewell", "acknowledgment"}:
-                return False
+        return bool(needs_memory)
 
-        return True
+    async def _decide_memory_required(self, request: str, understanding=None, needs_memory: bool = False) -> bool:
+        return self.should_inject_memory(request, understanding, needs_memory=needs_memory)
 
-    async def retrieve_useful_context(self, user_id: str, current_request: str, understanding=None) -> List[MemoryObject]:
+    async def retrieve_useful_context(
+        self,
+        user_id: str,
+        current_request: str,
+        understanding=None,
+        needs_memory: bool = False,
+    ) -> List[MemoryObject]:
         """
         Fetch all stored facts on broad self-queries; otherwise embed the query via
         nomic-embed-text, keep only facts with cosine similarity >= 0.55, and rank with MemoryRanker.
         """
-        memory_required = await self._decide_memory_required(current_request, understanding)
+        memory_required = await self._decide_memory_required(
+            current_request, understanding, needs_memory=needs_memory
+        )
         if not memory_required:
             return []
 

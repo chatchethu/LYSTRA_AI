@@ -304,7 +304,31 @@ export function ChatComposer({ onShowAuth }: ChatComposerProps) {
       if (activeConvId && uuidRe.test(activeConvId) && uuidRe.test(detail.messageId)) {
         try {
           const { conversationsClient } = await import("@/lib/api/conversations");
-          await conversationsClient.truncateMessagesFrom(activeConvId, detail.messageId);
+          try {
+            await conversationsClient.truncateMessagesFrom(activeConvId, detail.messageId);
+          } catch (firstErr: unknown) {
+            const status = (firstErr as { status?: number })?.status;
+            // Newly sent messages carry a client-side temp UUID until reload; resolve the real DB id if 404
+            if (status === 404) {
+              const dbMsgs = await conversationsClient.getMessages(activeConvId);
+              const originalContent = (currentMessages[idx].content || "").trim();
+              const byIdx =
+                dbMsgs[idx]?.role === "user" && (dbMsgs[idx]?.content || "").trim() === originalContent
+                  ? dbMsgs[idx]
+                  : null;
+              const byContent =
+                byIdx ||
+                [...dbMsgs]
+                  .reverse()
+                  .find((m) => m.role === "user" && (m.content || "").trim() === originalContent);
+              if (!byContent?.id) {
+                throw firstErr;
+              }
+              await conversationsClient.truncateMessagesFrom(activeConvId, byContent.id);
+            } else {
+              throw firstErr;
+            }
+          }
         } catch (err) {
           console.error("Failed to truncate conversation history:", err);
           showErrorToast("Could not update conversation history. Please try again.");
