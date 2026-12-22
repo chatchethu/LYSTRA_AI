@@ -222,10 +222,76 @@ async def chat_stream(
         logger.exception("chat_stream_failed", conversation_id=str(chat_request.conversation_id))
         raise HTTPException(status_code=500, detail="Internal server error")
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 class CancelRequest(BaseModel):
     request_id: str
+
+class MessageContentUpdate(BaseModel):
+    content: str = Field(..., min_length=1, max_length=100_000)
+
+@router.patch("/api/v1/messages/{message_id}")
+async def update_message_content(
+    message_id: str,
+    body: MessageContentUpdate,
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+):
+    """Persist user edits (e.g., edited Canvas drafts) back to the database so future turns see them."""
+    try:
+        msg_uuid = uuid.UUID(message_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid message ID format")
+
+    msg = await crud_message.get(db, id=msg_uuid, user_id=current_user.id)
+    if not msg:
+        raise HTTPException(status_code=404, detail="Message not found")
+
+    msg.content = body.content
+    await db.commit()
+    await db.refresh(msg)
+    return {"id": str(msg.id), "content": msg.content}
+
+
+@router.delete("/api/v1/conversations/{conversation_id}/messages/from/{message_id}")
+async def truncate_messages_from(
+    conversation_id: str,
+    message_id: str,
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+):
+    """Delete a user message and all subsequent messages in a conversation before re-submitting an edit."""
+    from sqlalchemy import delete as sa_delete, or_
+    from backend.db.models.message import Message as MessageModel
+
+    try:
+        conv_uuid = uuid.UUID(conversation_id)
+        msg_uuid = uuid.UUID(message_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid conversation or message ID format")
+
+    conv = await crud_conversation.get(db, id=conv_uuid, user_id=current_user.id)
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    target = await crud_message.get(db, id=msg_uuid, user_id=current_user.id)
+    if not target or target.conversation_id != conv_uuid:
+        raise HTTPException(status_code=404, detail="Message not found")
+
+    stmt = (
+        sa_delete(MessageModel)
+        .where(
+            MessageModel.conversation_id == conv_uuid,
+            MessageModel.user_id == current_user.id,
+            or_(
+                MessageModel.id == msg_uuid,
+                MessageModel.created_at > target.created_at,
+            ),
+        )
+    )
+    res = await db.execute(stmt)
+    await db.commit()
+    return {"deleted_count": res.rowcount or 0}
 
 @router.post("/api/v1/chat/cancel")
 async def cancel_chat_request(

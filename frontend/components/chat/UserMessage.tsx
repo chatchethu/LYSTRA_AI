@@ -10,6 +10,7 @@ interface UserMessageProps {
   attachments?: MessageAttachment[];
   isGroupStart?: boolean;
   isGroupEnd?: boolean;
+  disabled?: boolean;
   onReply?: () => void;
   onEdit?: (newContent: string) => void;
 }
@@ -35,13 +36,14 @@ function getFileExtLabel(filename: string, fileType: string): string {
   return (fileType || "FILE").toUpperCase();
 }
 
-export const UserMessage = memo(function UserMessage({ content, status, attachments = [], onEdit }: UserMessageProps) {
+export const UserMessage = memo(function UserMessage({ content, status, attachments = [], disabled = false, onEdit }: UserMessageProps) {
   const [isEditing, setIsEditing] = useState(false);
   const [draft, setDraft] = useState(content);
   const hasText = Boolean(content && content.trim().length > 0);
   const validAttachments = attachments.filter((att) => att && att.file_id && att.filename);
 
   const commitEdit = () => {
+    if (disabled) return;
     const trimmed = draft.trim();
     if (trimmed && trimmed !== content.trim() && onEdit) {
       onEdit(trimmed);
@@ -109,7 +111,7 @@ export const UserMessage = memo(function UserMessage({ content, status, attachme
                   setIsEditing(false);
                 }
               }}
-              rows={3}
+              rows={Math.min(8, Math.max(2, draft.split("\n").length))}
               autoFocus
               aria-label="Edit message"
               className="w-full resize-none bg-transparent text-[15px] text-gray-100 outline-none custom-scrollbar"
@@ -129,18 +131,18 @@ export const UserMessage = memo(function UserMessage({ content, status, attachme
               <button
                 type="button"
                 onClick={commitEdit}
-                disabled={!draft.trim()}
+                disabled={disabled || !draft.trim()}
                 className="inline-flex items-center gap-1 rounded-lg bg-primary px-3 py-1 text-xs font-medium text-white hover:bg-primary/90 disabled:opacity-50 transition"
               >
                 <Check size={13} />
-                Save &amp; Send
+                Save &amp; Submit
               </button>
             </div>
           </div>
         ) : (
           hasText && (
             <div className="flex items-center gap-2 self-end">
-              {onEdit && (
+              {onEdit && !disabled && (
                 <button
                   type="button"
                   onClick={() => {

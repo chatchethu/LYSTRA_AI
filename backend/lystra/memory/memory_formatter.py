@@ -28,7 +28,7 @@ class MemoryFormatter:
             value = self._sanitize(getattr(m, "value", "")).strip()
             if not value:
                 continue
-            if m.type == MemoryType.IDENTITY_NAME:
+            if m.type == MemoryType.IDENTITY_NAME and not value.lower().startswith(("user's name", "user's preferred name")):
                 lines.append(f"- User's preferred name is {value}.")
             else:
                 lines.append(f"- {value}")

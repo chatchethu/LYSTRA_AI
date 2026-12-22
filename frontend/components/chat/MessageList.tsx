@@ -1,6 +1,7 @@
 "use client";
 
 import { useChatStore } from "@/store/chatStore";
+import { conversationsClient } from "@/lib/api/conversations";
 import { UserMessage } from "./UserMessage";
 import { AssistantMessage } from "./AssistantMessage";
 import { useEffect, useRef, useState, useMemo, useSyncExternalStore } from "react";
@@ -19,6 +20,7 @@ const getServerGreetingSnapshot = () => "Welcome";
 export function MessageList() {
   const messages = useChatStore(state => state.messages);
   const streamingStatus = useChatStore(state => state.streamingStatus);
+  const isGenerating = useChatStore(state => state.isGenerating);
   const isLoadingHistory = useChatStore(state => state.isLoadingHistory);
   const bottomRef = useRef<HTMLDivElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -34,6 +36,17 @@ export function MessageList() {
   const rafScrollRef = useRef<number | null>(null);
   const setRegenerateMessageId = useChatStore(state => state.setRegenerateMessageId);
   const setReplyToMessageId = useChatStore(state => state.setReplyToMessageId);
+  const updateMessage = useChatStore(state => state.updateMessage);
+
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const handleSaveDraft = (messageId: string, updatedText: string) => {
+    updateMessage(messageId, { content: updatedText });
+    if (UUID_RE.test(messageId)) {
+      conversationsClient.updateMessage(messageId, updatedText).catch((err) => {
+        console.error("Failed to persist draft edit:", err);
+      });
+    }
+  };
 
   const handleScroll = () => {
     if (!scrollContainerRef.current) return;
@@ -228,6 +241,7 @@ export function MessageList() {
                 attachments={msg.attachments}
                 isGroupStart={msg.isGroupStart}
                 isGroupEnd={msg.isGroupEnd}
+                disabled={isGenerating}
                 onReply={() => setReplyToMessageId(msg.id)}
                 onEdit={(newContent) =>
                   window.dispatchEvent(
@@ -250,6 +264,7 @@ export function MessageList() {
                 onReply={() => setReplyToMessageId(msg.id)}
                 onRegenerate={canRegenerate ? () => setRegenerateMessageId(msg.id) : undefined}
                 onQuickAdjust={(modifier) => setRegenerateMessageId(msg.id, modifier)}
+                onSaveDraft={(updatedText) => handleSaveDraft(msg.id, updatedText)}
               />
             )}
           </motion.div>

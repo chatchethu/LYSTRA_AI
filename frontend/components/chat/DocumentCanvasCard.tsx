@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { FileText, Copy, Check, Download, Maximize2, X, Pencil } from "lucide-react";
 import { ResponseRenderer } from "./markdown/ResponseRenderer";
 
@@ -8,16 +9,18 @@ interface DocumentCanvasCardProps {
   title: string;
   content: string;
   isStreaming: boolean;
+  onSaveEdit?: (updatedContent: string) => void;
 }
 
-export function DocumentCanvasCard({ title, content, isStreaming }: DocumentCanvasCardProps) {
+export function DocumentCanvasCard({ title, content, isStreaming, onSaveEdit }: DocumentCanvasCardProps) {
   const [copied, setCopied] = useState(false);
   const [isExpanded, setIsExpanded] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
+  const [savedNotice, setSavedNotice] = useState(false);
   const [editedContent, setEditedContent] = useState<string | null>(null);
   const [prevContent, setPrevContent] = useState(content);
 
-  // Sync local editor only when parent content actually changes (e.g., streaming), never reverting edits on Done
+  // Sync local editor only when parent content actually changes (e.g., streaming), never reverting edits on Save
   if (prevContent !== content) {
     setPrevContent(content);
     if (!isEditing) {
@@ -27,14 +30,30 @@ export function DocumentCanvasCard({ title, content, isStreaming }: DocumentCanv
 
   const currentContent = editedContent ?? content;
 
-  // Close expanded full-screen view on Escape
+  const handleToggleEdit = () => {
+    if (isEditing) {
+      if (onSaveEdit) {
+        onSaveEdit(currentContent);
+      }
+      setSavedNotice(true);
+      setTimeout(() => setSavedNotice(false), 1800);
+    }
+    setIsEditing((prev) => !prev);
+  };
+
+  // Close expanded full-screen view on Escape and lock background scroll
   useEffect(() => {
     if (!isExpanded) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") setIsExpanded(false);
     };
     document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      document.removeEventListener("keydown", onKeyDown);
+    };
   }, [isExpanded]);
 
   const activeText = currentContent.trim();
@@ -61,14 +80,14 @@ export function DocumentCanvasCard({ title, content, isStreaming }: DocumentCanv
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  const cardBody = (
+  const renderCard = (expanded: boolean) => (
     <div
-      className={`my-2 overflow-hidden rounded-2xl border border-white/15 bg-[#12161f] shadow-xl ${
-        isExpanded ? "flex max-h-[88vh] flex-col" : ""
+      className={`overflow-hidden rounded-2xl border border-white/15 bg-[#12161f] shadow-xl ${
+        expanded ? "flex max-h-[88vh] w-full flex-col my-0" : "my-2"
       }`}
     >
       {/* Document Header Bar */}
-      <div className="flex items-center justify-between gap-3 border-b border-white/10 bg-white/[0.04] px-4 py-3">
+      <div className="flex shrink-0 items-center justify-between gap-3 border-b border-white/10 bg-white/[0.04] px-4 py-3">
         <div className="flex min-w-0 items-center gap-2.5">
           <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-blue-500/15 text-blue-400">
             <FileText size={16} />
@@ -88,17 +107,19 @@ export function DocumentCanvasCard({ title, content, isStreaming }: DocumentCanv
           {!isStreaming && (
             <button
               type="button"
-              onClick={() => setIsEditing((prev) => !prev)}
-              title={isEditing ? "Preview draft" : "Edit draft"}
+              onClick={handleToggleEdit}
+              title={isEditing ? "Save draft edits" : "Edit draft"}
               aria-pressed={isEditing}
-              className={`rounded-lg px-2 py-1.5 text-xs font-medium transition flex items-center gap-1.5 ${
+              className={`rounded-lg px-2.5 py-1.5 text-xs font-medium transition flex items-center gap-1.5 border ${
                 isEditing
-                  ? "bg-blue-500/20 text-blue-300 border border-blue-400/40"
-                  : "bg-white/5 text-gray-200 hover:bg-white/15"
+                  ? "bg-blue-600 text-white border-blue-500 hover:bg-blue-500"
+                  : savedNotice
+                    ? "bg-emerald-500/15 text-emerald-300 border-emerald-400/30"
+                    : "bg-white/5 text-gray-200 border-transparent hover:bg-white/15"
               }`}
             >
-              <Pencil size={13} />
-              <span className="hidden sm:inline">{isEditing ? "Done" : "Edit"}</span>
+              {isEditing ? <Check size={13} /> : savedNotice ? <Check size={13} /> : <Pencil size={13} />}
+              <span className="hidden sm:inline">{isEditing ? "Save" : savedNotice ? "Saved" : "Edit"}</span>
             </button>
           )}
 
@@ -124,27 +145,31 @@ export function DocumentCanvasCard({ title, content, isStreaming }: DocumentCanv
           <button
             type="button"
             onClick={() => setIsExpanded((prev) => !prev)}
-            title={isExpanded ? "Close full view" : "Expand document"}
-            aria-label={isExpanded ? "Close full view" : "Expand document"}
+            title={expanded ? "Close full view" : "Expand document"}
+            aria-label={expanded ? "Close full view" : "Expand document"}
             className="rounded-lg bg-white/5 p-1.5 text-gray-300 transition hover:bg-white/15 hover:text-white"
           >
-            {isExpanded ? <X size={14} /> : <Maximize2 size={14} />}
+            {expanded ? <X size={14} /> : <Maximize2 size={14} />}
           </button>
         </div>
       </div>
 
       {/* Document Content Area */}
       <div
-        className={`overflow-y-auto px-6 py-5 text-[15px] leading-7 text-gray-100 custom-scrollbar ${
-          isExpanded ? "flex-1" : "max-h-[480px]"
+        className={`min-h-0 overflow-y-auto px-6 py-5 text-[15px] leading-7 text-gray-100 custom-scrollbar ${
+          expanded ? "flex-1" : "max-h-[480px]"
         }`}
       >
         {isEditing ? (
           <textarea
             value={currentContent}
             onChange={(e) => setEditedContent(e.target.value)}
+            rows={expanded ? 22 : 14}
+            autoFocus
             aria-label="Edit draft document"
-            className="min-h-[280px] w-full resize-y bg-transparent font-body text-[15px] leading-7 text-gray-100 outline-none custom-scrollbar"
+            className={`w-full bg-transparent font-body text-[15px] leading-7 text-gray-100 rounded-lg border border-blue-400/40 p-3 focus:outline-none focus:ring-2 focus:ring-blue-500/50 custom-scrollbar ${
+              expanded ? "min-h-[60vh] resize-none" : "min-h-[280px] resize-y"
+            }`}
           />
         ) : (
           <ResponseRenderer content={currentContent} isStreaming={isStreaming} />
@@ -153,21 +178,27 @@ export function DocumentCanvasCard({ title, content, isStreaming }: DocumentCanv
     </div>
   );
 
-  if (isExpanded) {
-    return (
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label={title || "Draft Document"}
-        onClick={(e) => {
-          if (e.target === e.currentTarget) setIsExpanded(false);
-        }}
-        className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 sm:p-6 backdrop-blur-sm"
-      >
-        <div className="w-full max-w-4xl">{cardBody}</div>
-      </div>
-    );
-  }
-
-  return cardBody;
+  return (
+    <>
+      <div aria-hidden={isExpanded || undefined}>{renderCard(false)}</div>
+      {isExpanded &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={title || "Draft Document"}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setIsExpanded(false);
+            }}
+            className="fixed inset-0 z-[100] flex items-center justify-center bg-black/80 p-4 sm:p-6 backdrop-blur-sm"
+          >
+            <div className="flex w-full max-w-4xl max-h-[88vh] flex-col">
+              {renderCard(true)}
+            </div>
+          </div>,
+          document.body
+        )}
+    </>
+  );
 }

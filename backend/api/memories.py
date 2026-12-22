@@ -15,6 +15,7 @@ from backend.db.models.audit_log import AuditLog
 from backend.crud.memory import memory as crud_memory
 from backend.schemas.memory import MemoryResponse, MemoryCreate
 from backend.lystra.memory.encryption import MemoryEncryption
+from backend.lystra.memory.memory_extractor import MemoryExtractor
 
 logger = structlog.get_logger(__name__)
 router = APIRouter(prefix="/api/v1/memory", tags=["memory"])
@@ -73,15 +74,15 @@ def _to_decrypted_response(row, enc: MemoryEncryption) -> MemoryResponse:
 
 
 class MemoryCreateInput(BaseModel):
-    content: str
+    content: str = Field(..., min_length=1, max_length=10000)
     memory_type: str = "useful_context"
-    importance: float = 0.5
+    importance: float = Field(default=0.5, ge=0.0, le=1.0)
     source: str = "manual"
 
 class MemoryUpdateInput(BaseModel):
-    content: Optional[str] = None
+    content: Optional[str] = Field(default=None, min_length=1, max_length=10000)
     memory_type: Optional[str] = None
-    importance: Optional[float] = None
+    importance: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     status: Optional[str] = None
 
 class SearchQuery(BaseModel):
@@ -175,6 +176,8 @@ async def add_memory(
     plain_content = (memory_in.content or "").strip()[:10000]
     if not plain_content:
         raise HTTPException(status_code=400, detail="Memory content cannot be empty")
+    if MemoryExtractor._contains_pii(plain_content):
+        raise HTTPException(status_code=400, detail="Memory cannot contain sensitive personal data (email, phone, ID numbers, or API keys).")
     norm_type = (memory_in.memory_type or "").strip().lower()
     if norm_type not in ALLOWED_MEMORY_TYPES:
         raise HTTPException(status_code=400, detail=f"Invalid memory_type: {memory_in.memory_type}")
@@ -242,6 +245,8 @@ async def update_memory(
         plain_content = update_data["content"].strip()[:10000]
         if not plain_content:
             raise HTTPException(status_code=400, detail="Memory content cannot be empty")
+        if MemoryExtractor._contains_pii(plain_content):
+            raise HTTPException(status_code=400, detail="Memory cannot contain sensitive personal data (email, phone, ID numbers, or API keys).")
         update_data["content"] = enc.encrypt(plain_content)
         try:
             update_data["embedding"] = await llm.embed(plain_content)

@@ -41,7 +41,8 @@ class MemoryExtractor:
             total += n
         return total % 10 == 0
 
-    def _contains_pii(self, text: str) -> bool:
+    @staticmethod
+    def _contains_pii(text: str) -> bool:
         """Defense-in-depth detector for sensitive PII, secrets, and credentials."""
         if not text:
             return False
@@ -58,7 +59,7 @@ class MemoryExtractor:
         if re.search(r"\b[A-Z]{5}\d{4}[A-Z]\b", text):
             return True
         # Common API keys / tokens
-        if re.search(r"\b(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})\b", text):
+        if re.search(r"\b(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|tvly-[A-Za-z0-9_-]{12,}|fc-[0-9a-f]{20,})\b", text):
             return True
         # Explicit password / secret assignments
         if re.search(r"\b(?:password|passwd|pwd|api[_ -]?key|secret[_ -]?key)\s*(?:is|=|:)\s*\S{4,}", text, re.IGNORECASE):
@@ -66,7 +67,7 @@ class MemoryExtractor:
         # Credit card numbers (13-19 digits, verified with Luhn checksum to avoid false positives)
         for match in re.finditer(r"\b(?:\d[ -]*?){13,19}\b", text):
             digits = re.sub(r"\D", "", match.group(0))
-            if 13 <= len(digits) <= 19 and self._passes_luhn(digits):
+            if 13 <= len(digits) <= 19 and MemoryExtractor._passes_luhn(digits):
                 return True
         # 10+ digit phone numbers
         if re.search(r"\b(?:\+\d{1,3}[-.\s]?)?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}\b", text):
@@ -109,13 +110,12 @@ class MemoryExtractor:
         if persistence == "none" and mem_type != MemoryType.TEMPORARY:
             return None
 
-        # Step 2: Determine Explicit vs Inferred and Confidence
-        if classification.source == "explicit":
-            source = MemorySource.EXPLICIT
-            confidence = self.explicit_confidence
-        else:
-            source = MemorySource.INFERRED
-            confidence = self.base_inferred_confidence + (min(len(context_history), self.max_context_history_bonus_turns) * self.context_history_bonus) 
+        # Step 2: Explicit-only policy (never persist inferred guesses)
+        if classification.source != "explicit":
+            logger.info("memory_candidate_dropped", user_id=user_id, reason="inferred_memory_rejected")
+            return None
+        source = MemorySource.EXPLICIT
+        confidence = self.explicit_confidence
 
         importance = classification.importance
 
@@ -124,7 +124,10 @@ class MemoryExtractor:
         if mem_type == MemoryType.TEMPORARY:
             expires_at = datetime.now(timezone.utc) + timedelta(days=7)
 
-        fact = classification.extracted_fact if classification.extracted_fact else message
+        # Never fall back to storing the raw user message when no clean fact was extracted
+        fact = (classification.extracted_fact or "").strip()
+        if not fact or self._contains_pii(fact):
+            return None
         
         # Fix #3: Use stable hash instead of built-in hash()
         if classification.canonical_key and classification.canonical_key != "memory":
@@ -255,21 +258,22 @@ class MemoryExtractor:
             f'NEW USER MESSAGE:\n"{cleaned_msg}"\n\n'
             f"Allowed types: {allowed_types_str}\n\n"
             "Strict Rules:\n"
-            "1. Only act on durable personal facts, goals, identity, preferences, projects, or explicit corrections stated inside NEW USER MESSAGE.\n"
-            "2. NEVER store one-off questions, weather/news/search queries, greetings, math, coding questions, document questions, or UI commands.\n"
-            "3. Choose the exact action:\n"
-            "   - ADD: brand-new durable fact not already covered by an existing memory.\n"
+            "1. EXPLICIT FIRST-PERSON FACTS ONLY: Save ONLY durable personal facts, goals, identity, preferences, projects, or explicit corrections that the user explicitly stated about themselves in the first person (e.g., 'My name is ...', 'I live in ...', 'I am applying for ...', 'I prefer ...').\n"
+            "2. NO INFERENCE OR GUESSING: NEVER infer, guess, or extrapolate job titles, programming languages, tech stacks, skills, or countries based on topics, tools, or questions the user merely asks about.\n"
+            "3. NEVER store one-off questions, weather/news/search queries, greetings, math, coding questions, document questions, or UI commands.\n"
+            "4. Choose the exact action:\n"
+            "   - ADD: brand-new explicit durable fact not already covered by an existing memory.\n"
             "   - UPDATE: user explicitly changed, moved, updated, or contradicted an existing memory (MUST set target_id to that existing memory's id).\n"
             "   - DELETE: user explicitly asked to forget/remove a fact or negated it completely (MUST set target_id to that existing memory's id).\n"
-            "4. NEVER re-add a fact already saved in EXISTING SAVED MEMORIES.\n"
-            "5. Choose the most accurate `type` and `importance` (0.4-1.0):\n"
+            "5. NEVER re-add a fact already saved in EXISTING SAVED MEMORIES.\n"
+            "6. Choose the most accurate `type` and `importance` (0.4-1.0):\n"
             "   - identity_name / identity_other (name, city/country, job role): 0.85-0.95\n"
             "   - preference / communication_preference (style, tone, format): 0.75-0.85\n"
             "   - ongoing_project (active project, degree, long-term goal): 0.75-0.85\n"
             "   - useful_context (minor background detail): 0.55-0.70\n"
             "   - recurring_task: 0.55-0.65\n"
             "   - temporary_information (short-term state expiring soon): 0.40-0.55\n"
-            "6. If nothing durable is new/changed/removed, return {\"operations\": []}.\n"
+            "7. If no explicit personal fact is new/changed/removed, return {\"operations\": []}.\n"
             "Output ONLY valid JSON:\n"
             '{"operations": [{"action": "ADD|UPDATE|DELETE", "target_id": null, "fact": "User ...", "type": "useful_context", "importance": 0.65}]}'
         )

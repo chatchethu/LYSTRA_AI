@@ -3,7 +3,7 @@ import datetime
 import json
 import asyncio
 import structlog
-from .schemas import MemoryObject, MemoryStatus
+from .schemas import MemoryObject, MemoryStatus, MemoryType
 from backend.config import get_settings
 
 logger = structlog.get_logger(__name__)
@@ -142,9 +142,18 @@ Return ONLY a JSON array of these objects."""
                 # Explicit fallback instead of returning [] silently
                 return filtered[:15]
                 
-            # Fix #4: Sort explicitly by effective_score before taking top 5
+            # Sort explicitly by effective_score before taking top 6, always retaining core identity facts
             scored.sort(key=lambda x: x[0], reverse=True)
-            return [m for _, m in scored[:5]]
+            ranked = [m for _, m in scored[:6]]
+            seen_ids = {m.id for m in ranked if getattr(m, "id", None)}
+            for m in filtered:
+                m_type_val = m.type.value if hasattr(m.type, "value") else str(m.type)
+                if m_type_val in {MemoryType.IDENTITY_NAME.value, MemoryType.IDENTITY_OTHER.value}:
+                    if not getattr(m, "id", None) or m.id not in seen_ids:
+                        ranked.append(m)
+                        if getattr(m, "id", None):
+                            seen_ids.add(m.id)
+            return ranked[:10]
             
         except asyncio.TimeoutError:
             logger.warning("memory_ranking_timeout")

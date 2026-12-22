@@ -292,10 +292,26 @@ export function ChatComposer({ onShowAuth }: ChatComposerProps) {
         return;
       }
       const trimmed = detail.content.trim();
-      const currentMessages = useChatStore.getState().messages;
+      const store = useChatStore.getState();
+      const currentMessages = store.messages;
       const idx = currentMessages.findIndex((m) => m.id === detail.messageId);
       if (idx === -1) return;
       const originalAttachments = currentMessages[idx].attachments;
+      const activeConvId = store.conversationId;
+      const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+      // Truncate orphaned messages in Postgres BEFORE sending the edited prompt so backend history stays clean
+      if (activeConvId && uuidRe.test(activeConvId) && uuidRe.test(detail.messageId)) {
+        try {
+          const { conversationsClient } = await import("@/lib/api/conversations");
+          await conversationsClient.truncateMessagesFrom(activeConvId, detail.messageId);
+        } catch (err) {
+          console.error("Failed to truncate conversation history:", err);
+          showErrorToast("Could not update conversation history. Please try again.");
+          return;
+        }
+      }
+
       const branched = [
         ...currentMessages.slice(0, idx),
         {
@@ -306,13 +322,13 @@ export function ChatComposer({ onShowAuth }: ChatComposerProps) {
           createdAt: new Date().toISOString(),
         },
       ];
-      useChatStore.getState().setMessages(branched);
+      store.setMessages(branched);
       const fileIds = (originalAttachments || []).map((a) => a.file_id);
       await executeStream(trimmed, null, fileIds, originalAttachments);
     };
     window.addEventListener("lystra-edit-send", handleEditSend);
     return () => window.removeEventListener("lystra-edit-send", handleEditSend);
-  }, [isAuthenticated, onShowAuth, conversationId, executeStream]);
+  }, [isAuthenticated, onShowAuth, conversationId, executeStream, showErrorToast]);
 
   const uploadSingleFile = useCallback(async (file: File) => {
     if (!isAuthenticated) {

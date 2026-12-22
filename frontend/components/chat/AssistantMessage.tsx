@@ -19,6 +19,7 @@ interface AssistantMessageProps {
   onQuickAdjust?: (modifier: string) => void;
   onReply?: () => void;
   onFeedback?: (vote: "up" | "down") => void;
+  onSaveDraft?: (updatedContent: string) => void;
 }
 
 const TEXT_BLOCK_TYPES = new Set(["text", "markdown"]);
@@ -84,6 +85,18 @@ function parseCanvasSegments(rawText: string, isStreaming: boolean): ContentSegm
   return segments;
 }
 
+function replaceCanvasSegmentContent(rawText: string, targetCanvasIdx: number, newBody: string): string {
+  const regex = /(<canvas\b[^>]*>)([\s\S]*?)(<\/canvas>|$)/gi;
+  let canvasSeen = 0;
+  return rawText.replace(regex, (fullMatch, openTag: string, _oldBody: string, closeTag: string) => {
+    const isTarget = canvasSeen === targetCanvasIdx;
+    canvasSeen += 1;
+    if (!isTarget) return fullMatch;
+    const endTag = closeTag || "</canvas>";
+    return `${openTag}\n${newBody}\n${endTag}`;
+  });
+}
+
 function useNormalizedMessage(content: string, blocks: NovaBlock[] | undefined) {
   return useMemo(() => {
     const fallbackBlocks = blocks ?? [];
@@ -131,6 +144,7 @@ export const AssistantMessage = memo(function AssistantMessage({
   onQuickAdjust,
   onReply,
   onFeedback,
+  onSaveDraft,
 }: AssistantMessageProps) {
   const { displayContent, displayBlocks } = useNormalizedMessage(content, blocks);
 
@@ -189,23 +203,42 @@ export const AssistantMessage = memo(function AssistantMessage({
             {segments.length === 0 ? (
               <ResponseRenderer content={displayContent} isStreaming={isStreaming && !isThinking} />
             ) : (
-              segments.map((seg, idx) => {
-                const segStreaming = isStreaming && !isThinking && idx === segments.length - 1;
-                return seg.type === "canvas" ? (
-                  <DocumentCanvasCard
-                    key={`canvas-${idx}`}
-                    title={seg.title}
-                    content={seg.content}
-                    isStreaming={segStreaming}
-                  />
-                ) : (
-                  <ResponseRenderer
-                    key={`text-${idx}`}
-                    content={seg.content}
-                    isStreaming={segStreaming}
-                  />
-                );
-              })
+              (() => {
+                let canvasCounter = 0;
+                return segments.map((seg, idx) => {
+                  const segStreaming = isStreaming && !isThinking && idx === segments.length - 1;
+                  if (seg.type === "canvas") {
+                    const currentCanvasIdx = canvasCounter++;
+                    return (
+                      <DocumentCanvasCard
+                        key={`canvas-${idx}`}
+                        title={seg.title}
+                        content={seg.content}
+                        isStreaming={segStreaming}
+                        onSaveEdit={
+                          onSaveDraft
+                            ? (updatedCanvasText) => {
+                                const nextRaw = replaceCanvasSegmentContent(
+                                  displayContent,
+                                  currentCanvasIdx,
+                                  updatedCanvasText
+                                );
+                                onSaveDraft(nextRaw);
+                              }
+                            : undefined
+                        }
+                      />
+                    );
+                  }
+                  return (
+                    <ResponseRenderer
+                      key={`text-${idx}`}
+                      content={seg.content}
+                      isStreaming={segStreaming}
+                    />
+                  );
+                });
+              })()
             )}
           </div>
         )}

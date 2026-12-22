@@ -173,9 +173,13 @@ class DBMemoryStorage:
         if not memory.id:
             logger.error("update_memory_called_without_id", user_id=str(memory.user_id))
             return
+        plain_val = str(memory.value)[:10000]
+        if MemoryExtractor._contains_pii(plain_val):
+            logger.warning("memory_write_blocked_pii", action="update", user_id=str(memory.user_id), memory_id=str(memory.id))
+            raise ValueError("Memory content rejected: contains sensitive personal data or credentials.")
             
         async with self._session() as db:
-            content_str = self.encryption.encrypt(str(memory.value)[:10000]) # Length cap and encryption
+            content_str = self.encryption.encrypt(plain_val) # Length cap and encryption
             status_val = memory.status.value if hasattr(memory.status, "value") else memory.status
             update_data = {
                 "content": content_str,
@@ -213,7 +217,11 @@ class DBMemoryStorage:
             await db.commit()
 
     async def add_memory(self, memory: MemoryObject):
-        content_str = self.encryption.encrypt(str(memory.value)[:10000]) # Standardize encryption in DBMemoryStorage
+        plain_val = str(memory.value)[:10000]
+        if MemoryExtractor._contains_pii(plain_val):
+            logger.warning("memory_write_blocked_pii", action="add", user_id=str(memory.user_id))
+            raise ValueError("Memory content rejected: contains sensitive personal data or credentials.")
+        content_str = self.encryption.encrypt(plain_val) # Standardize encryption in DBMemoryStorage
         async with self._session() as db:
             from backend.schemas.memory import MemoryCreate
             obj_in = MemoryCreate(
@@ -257,6 +265,24 @@ class DBMemoryStorage:
             now = datetime.now(timezone.utc)
             uuids = [uuid.UUID(m_id) for m_id in memory_ids]
             await crud_memory.touch_last_used(db, uuids, now)
+            await db.commit()
+
+    async def bulk_supersede_memories(self, user_id: str, memory_ids: List[str]):
+        """Mark multiple consolidated memories as superseded in a single DB transaction."""
+        if not memory_ids:
+            return
+        from sqlalchemy import update as sa_update
+        uuids = [uuid.UUID(str(m_id)) for m_id in memory_ids if m_id]
+        if not uuids:
+            return
+        async with self._session() as db:
+            now = datetime.now(timezone.utc)
+            await db.execute(
+                sa_update(Memory)
+                .where(Memory.user_id == uuid.UUID(str(user_id)), Memory.id.in_(uuids))
+                .values(status=MemoryStatus.SUPERSEDED.value, updated_at=now)
+            )
+            await self._audit(db, user_id, "memories_consolidated_superseded", details={"count": len(uuids)})
             await db.commit()
 
 
@@ -327,12 +353,15 @@ class MemoryManager:
                     
                     mems = await get_memories()
                     conflict = await self.updater.find_semantic_conflict(candidate, mems, self.extractor.llm)
-                    if conflict:
-                        resolved = self.updater.resolve_conflict(conflict, candidate)
-                        if not resolved.id: resolved.id = conflict.id
-                        await self.storage.update_memory(resolved)
-                    else:
-                        await self.storage.add_memory(candidate)
+                    try:
+                        if conflict:
+                            resolved = self.updater.resolve_conflict(conflict, candidate)
+                            if not resolved.id: resolved.id = conflict.id
+                            await self.storage.update_memory(resolved)
+                        else:
+                            await self.storage.add_memory(candidate)
+                    except ValueError as pii_err:
+                        logger.warning("explicit_feedback_memory_blocked", user_id=user_id, reason=str(pii_err))
                         
             if getattr(understanding, "implicit_feedback", None):
                 for feedback in understanding.implicit_feedback:
@@ -348,12 +377,15 @@ class MemoryManager:
                         
                     mems = await get_memories()
                     conflict = await self.updater.find_semantic_conflict(candidate, mems, self.extractor.llm)
-                    if conflict:
-                        resolved = self.updater.resolve_conflict(conflict, candidate)
-                        if not resolved.id: resolved.id = conflict.id
-                        await self.storage.update_memory(resolved)
-                    else:
-                        await self.storage.add_memory(candidate)
+                    try:
+                        if conflict:
+                            resolved = self.updater.resolve_conflict(conflict, candidate)
+                            if not resolved.id: resolved.id = conflict.id
+                            await self.storage.update_memory(resolved)
+                        else:
+                            await self.storage.add_memory(candidate)
+                    except ValueError as pii_err:
+                        logger.warning("implicit_feedback_memory_blocked", user_id=user_id, reason=str(pii_err))
 
         # Skip greetings, farewells, acknowledgments, and self-recall questions
         if intent in ["greeting", "farewell", "acknowledgment"]:
@@ -419,8 +451,11 @@ class MemoryManager:
                 target.expires_at = fact.expires_at
                 target.status = MemoryStatus.UPDATED
                 target.updated_at = datetime.now(timezone.utc)
-                await self.storage.update_memory(target)
-                logger.info("organic_memory_updated", user_id=user_id, memory_id=target.id, action="llm_update", type=target.type.value)
+                try:
+                    await self.storage.update_memory(target)
+                    logger.info("organic_memory_updated", user_id=user_id, memory_id=target.id, action="llm_update", type=target.type.value)
+                except ValueError as pii_err:
+                    logger.warning("organic_memory_update_blocked", user_id=user_id, reason=str(pii_err))
                 continue
 
             # ADD path: deduplicate high-similarity near-duplicates (>= 0.88)
@@ -444,11 +479,17 @@ class MemoryManager:
                 similar.status = MemoryStatus.UPDATED
                 similar.expires_at = fact.expires_at
                 similar.updated_at = datetime.now(timezone.utc)
-                await self.storage.update_memory(similar)
-                logger.info("organic_memory_updated", user_id=user_id, memory_id=similar.id, action="dedup_update", type=similar.type.value)
+                try:
+                    await self.storage.update_memory(similar)
+                    logger.info("organic_memory_updated", user_id=user_id, memory_id=similar.id, action="dedup_update", type=similar.type.value)
+                except ValueError as pii_err:
+                    logger.warning("organic_memory_dedup_blocked", user_id=user_id, reason=str(pii_err))
             else:
-                await self.storage.add_memory(fact)
-                logger.info("organic_memory_saved", user_id=user_id, type=fact.type.value, importance=fact.importance, fact_len=len(str(fact.value)))
+                try:
+                    await self.storage.add_memory(fact)
+                    logger.info("organic_memory_saved", user_id=user_id, type=fact.type.value, importance=fact.importance, fact_len=len(str(fact.value)))
+                except ValueError as pii_err:
+                    logger.warning("organic_memory_add_blocked", user_id=user_id, reason=str(pii_err))
 
     async def get_contextual_prompt_injection(
         self, user_id: str, current_request: str, understanding=None, verified_name: str = ""

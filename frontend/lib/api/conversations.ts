@@ -10,5 +10,14 @@ export const conversationsClient = {
       method: "PATCH",
       body: JSON.stringify(data),
     }),
+  updateMessage: (messageId: string, content: string) =>
+    fetchApi<{ id: string; content: string }>(`/api/v1/messages/${messageId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ content }),
+    }),
+  truncateMessagesFrom: (conversationId: string, messageId: string) =>
+    fetchApi<{ deleted_count: number }>(`/api/v1/conversations/${conversationId}/messages/from/${messageId}`, {
+      method: "DELETE",
+    }),
   delete: (id: string) => fetchApi(`/api/v1/conversations/${id}`, { method: "DELETE" }),
 };

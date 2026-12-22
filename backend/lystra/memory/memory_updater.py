@@ -166,28 +166,39 @@ Return JSON: {{"consolidated": "The single sentence..."}}"""
                 consolidated_text = data.get("consolidated")
                 
                 if consolidated_text:
+                    from .memory_extractor import MemoryExtractor
+                    clean_consolidated = str(consolidated_text).strip()[:1000]
+                    if not clean_consolidated or MemoryExtractor._contains_pii(clean_consolidated):
+                        logger.warning("consolidated_memory_blocked_pii", type=str(m_type))
+                        continue
                     m_type_val = m_type.value if hasattr(m_type, "value") else str(m_type)
                     emb = None
                     try:
-                        emb = await llm.embed(consolidated_text[:1000])
+                        emb = await llm.embed(clean_consolidated)
                     except Exception as emb_err:
                         logger.warning("consolidated_memory_embed_failed", error=str(emb_err))
+                    all_explicit = all(getattr(m, "source", None) == MemorySource.EXPLICIT for m in type_mems)
                     new_mem = MemoryObject(
                         user_id=type_mems[0].user_id,
                         type=m_type,
                         key=f"consolidated_{m_type_val}",
-                        value=consolidated_text[:1000],
+                        value=clean_consolidated,
                         importance=max((m.importance for m in type_mems), default=0.8),
                         confidence=max((m.confidence for m in type_mems), default=0.9),
-                        source=MemorySource.INFERRED,
+                        source=MemorySource.EXPLICIT if all_explicit else MemorySource.INFERRED,
                         status=MemoryStatus.ACTIVE,
                         embedding=emb,
                     )
                     
                     await storage.add_memory(new_mem)
-                    
+
+                    superseded_ids = [str(m.id) for m in type_mems if getattr(m, "id", None)]
                     for m in type_mems:
                         m.status = getattr(MemoryStatus, "SUPERSEDED", "superseded")
-                        await storage.update_memory(m)
+                    if hasattr(storage, "bulk_supersede_memories") and superseded_ids:
+                        await storage.bulk_supersede_memories(str(type_mems[0].user_id), superseded_ids)
+                    else:
+                        for m in type_mems:
+                            await storage.update_memory(m)
             except Exception as e:
                 logger.exception("memory_consolidation_failed", error=str(e))

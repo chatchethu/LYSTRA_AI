@@ -290,4 +290,157 @@ def test_blocked_login_wall_domains_filter():
         assert _is_blocked_domain(url) is False, f"Expected allowed: {url}"
 
 
+def test_memory_recall_typo_and_ranker_bypass():
+    from backend.lystra.memory.memory_retriever import MemoryRetriever
+    from backend.lystra.memory.schemas import MemoryObject, MemoryStatus, MemorySource, MemoryType
+
+    class FakeStorage:
+        async def fetch_active_memories(self, user_id):
+            return [
+                MemoryObject(
+                    id="m1",
+                    user_id=user_id,
+                    type=MemoryType.IDENTITY_NAME,
+                    key="name",
+                    value="User's name is Alex.",
+                    importance=0.95,
+                    confidence=0.95,
+                    source=MemorySource.EXPLICIT,
+                    status=MemoryStatus.ACTIVE,
+                )
+            ]
+
+        async def touch_last_used(self, ids):
+            return None
+
+    class CountingRanker:
+        def __init__(self):
+            self.calls = 0
+
+        async def rank_for_context(self, req, candidates):
+            self.calls += 1
+            return candidates
+
+    retriever = MemoryRetriever(llm_gateway=None, storage_backend=FakeStorage())
+    ranker = CountingRanker()
+    retriever.ranker = ranker
+
+    for q in (
+        "what you now about me",
+        "what do you know about me",
+        "do you now my name",
+        "who am i",
+        "tell me about myself",
+    ):
+        assert retriever._is_recall_self_query(q) is True, f"Expected recall=True: {q}"
+
+    for q in ("what is the price of milk", "weather today", "write a python script"):
+        assert retriever._is_recall_self_query(q) is False, f"Expected recall=False: {q}"
+
+    results = asyncio.run(retriever.retrieve_useful_context("u1", "what you now about me"))
+    assert len(results) == 1
+    assert ranker.calls == 0
+
+
+def test_memory_storage_pii_gate_and_formatter_no_double_prefix():
+    from backend.lystra.memory.memory_manager import DBMemoryStorage
+    from backend.lystra.memory.memory_formatter import MemoryFormatter
+    from backend.lystra.memory.schemas import MemoryObject, MemorySource, MemoryStatus, MemoryType
+
+    storage = DBMemoryStorage.__new__(DBMemoryStorage)
+    for bad in (
+        "User's email is alice@example.com",
+        "User key is tvly-abcdefghijklmnop",
+        "User key is fc-0123456789abcdef01234567",
+        "User phone is +91 9876543210",
+    ):
+        mem = MemoryObject(
+            id="m1",
+            user_id="u1",
+            type=MemoryType.CONTEXT,
+            key="k",
+            value=bad,
+            importance=0.8,
+            confidence=0.9,
+            source=MemorySource.EXPLICIT,
+            status=MemoryStatus.ACTIVE,
+        )
+        with pytest.raises(ValueError):
+            asyncio.run(storage.add_memory(mem))
+        with pytest.raises(ValueError):
+            asyncio.run(storage.update_memory(mem))
+
+    fmt = MemoryFormatter().format_memories_for_prompt([
+        MemoryObject(
+            id="m2",
+            user_id="u1",
+            type=MemoryType.IDENTITY_NAME,
+            key="name",
+            value="User's name is Alex.",
+            importance=0.95,
+            confidence=0.95,
+            source=MemorySource.EXPLICIT,
+            status=MemoryStatus.ACTIVE,
+        )
+    ])
+    assert fmt == "- User's name is Alex."
+
+
+def test_memory_consolidation_preserves_explicit_and_blocks_pii():
+    from backend.lystra.memory.memory_updater import MemoryUpdater
+    from backend.lystra.memory.schemas import MemoryObject, MemorySource, MemoryStatus, MemoryType
+
+    class FakeLLM:
+        def __init__(self, reply):
+            self.reply = reply
+
+        async def chat(self, *args, **kwargs):
+            return self.reply
+
+        async def embed(self, text):
+            return [0.1, 0.2]
+
+    class FakeStorage:
+        def __init__(self):
+            self.added = []
+            self.superseded = []
+
+        async def add_memory(self, mem):
+            self.added.append(mem)
+
+        async def bulk_supersede_memories(self, user_id, ids):
+            self.superseded.append((user_id, list(ids)))
+
+    mems = [
+        MemoryObject(
+            id=f"m{i}",
+            user_id="u1",
+            type=MemoryType.PREFERENCE,
+            key=f"k{i}",
+            value=f"User prefers option {i}.",
+            importance=0.8,
+            confidence=0.9,
+            source=MemorySource.EXPLICIT,
+            status=MemoryStatus.ACTIVE,
+        )
+        for i in range(3)
+    ]
+
+    updater = MemoryUpdater()
+    store_ok = FakeStorage()
+    asyncio.run(updater.consolidate_memories(mems, store_ok, FakeLLM('{"consolidated": "User prefers concise options."}')))
+    assert len(store_ok.added) == 1
+    assert store_ok.added[0].source == MemorySource.EXPLICIT
+    assert store_ok.superseded == [("u1", ["m0", "m1", "m2"])]
+
+    # Reset statuses and confirm PII consolidated text is blocked
+    for m in mems:
+        m.status = MemoryStatus.ACTIVE
+    store_pii = FakeStorage()
+    asyncio.run(updater.consolidate_memories(mems, store_pii, FakeLLM('{"consolidated": "Contact user at secret@example.com"}')))
+    assert store_pii.added == []
+    assert store_pii.superseded == []
+
+
+
 

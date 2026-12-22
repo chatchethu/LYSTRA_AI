@@ -8,16 +8,17 @@ import structlog
 logger = structlog.get_logger(__name__)
 
 _RECALL_SELF_PATTERNS = (
-    re.compile(r"\bwhat\s+(?:all\s+)?(?:do|can)\s+you\s+(?:remember|recall|know)\b"),
-    re.compile(r"\bwhat\s+you\s+(?:remember|recall|know)\s+about\s+me\b"),
-    re.compile(r"\b(?:do|can)\s+you\s+(?:remember|recall)\s+(?:me|my\b|what\b|where\b|who\b|anything\b)"),
+    re.compile(r"\bwhat\s+(?:all\s+)?(?:do|can)\s+you\s+(?:remember|recall|k?now)\b"),
+    re.compile(r"\bwhat\s+you\s+(?:remember|recall|k?now)\s+about\s+me\b"),
+    re.compile(r"\b(?:do|can)\s+you\s+(?:remember|recall|k?now)\s+(?:me|my\b|what\b|where\b|who\b|anything\b)"),
     re.compile(r"\bwhat\s+(?:did|have)\s+i\s+(?:tell|told)\s+you\b"),
     re.compile(r"\bwho\s+am\s+i\b"),
     re.compile(r"\b(?:what(?:'s|\s+is)|show(?:\s+me)?|tell\s+me)\s+my\s+profile\b"),
-    re.compile(r"\bhow\s+well\s+do\s+you\s+know\s+me\b"),
-    re.compile(r"\btell\s+me\s+(?:what\s+you\s+know\s+)?about\s+(?:me|myself)\b"),
+    re.compile(r"\bhow\s+well\s+do\s+you\s+k?now\s+me\b"),
+    re.compile(r"\btell\s+me\s+(?:what\s+you\s+k?now\s+)?about\s+(?:me|myself)\b"),
     re.compile(r"\bwhat\s+do\s+you\s+have\s+on\s+me\b"),
     re.compile(r"\b(?:list|show(?:\s+me)?|what\s+are)\s+my\s+memories\b"),
+    re.compile(r"\babout\s+(?:me|myself)\b"),
 )
 
 
@@ -67,10 +68,12 @@ class MemoryRetriever:
             return []
 
         limit = 6
-        if self._is_recall_self_query(current_request):
+        is_recall = self._is_recall_self_query(current_request)
+        if is_recall:
             active_memories = await self.storage.fetch_active_memories(user_id)
             if not active_memories:
                 return []
+            # Return ALL top active facts directly on self-recall (skip LLM ranker so nothing gets dropped or delayed)
             selected = sorted(active_memories, key=lambda m: (m.importance * m.confidence), reverse=True)[:15]
         else:
             if hasattr(self.storage, "has_active_memories"):
@@ -111,8 +114,8 @@ class MemoryRetriever:
             except Exception as e:
                 logger.warning("core_memory_fetch_failed", error=str(e))
 
-        if selected:
-            selected = await self.ranker.rank_for_context(current_request, selected)
+            if selected:
+                selected = await self.ranker.rank_for_context(current_request, selected)
 
         if selected:
             memory_ids = [m.id for m in selected if m.id]
