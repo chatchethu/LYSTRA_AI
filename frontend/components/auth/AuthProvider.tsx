@@ -11,6 +11,8 @@ interface User {
   id: string;
   email: string;
   username: string;
+  display_name?: string | null;
+  timezone?: string | null;
 }
 
 interface AuthContextType {
@@ -54,6 +56,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             id: data.id,
             email: data.email,
             username: data.username,
+            display_name: data.display_name ?? null,
+            timezone: data.timezone ?? null,
           });
         }
       } catch {

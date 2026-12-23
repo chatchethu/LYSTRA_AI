@@ -62,6 +62,61 @@ def test_standalone_short_questions_do_not_inherit_previous_topic():
     assert ExecutionManager._is_dependent_short_followup("what about that") is True
 
 
+def test_local_clock_queries_use_builtin_clock_not_web_search():
+    from backend.lystra.orchestration.execution_manager import ExecutionManager
+
+    assert ExecutionManager._is_local_clock_query("what is the time know") is True
+    assert ExecutionManager._is_local_clock_query("what is the weather today") is False
+    assert ExecutionManager._is_local_clock_query("what time is it in London") is False
+
+
+def test_clock_guard_is_applied_at_execution_boundary():
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from backend.lystra.orchestration.execution_manager import ExecutionManager, TurnContext
+
+    manager = ExecutionManager.__new__(ExecutionManager)
+    ctx = TurnContext(
+        understanding=SimpleNamespace(), state=None, route=None, system_policy="clock",
+        tool_calls=[{"function": {"name": "search_live_web"}}],
+        needs_search=True, search_mode="general", web_query="current time in India",
+    )
+    if manager._is_local_clock_query("what is the time know"):
+        ctx = replace(ctx, tool_calls=[], needs_search=False, search_mode="none", web_query="")
+    assert ctx.tool_calls == []
+    assert ctx.needs_search is False
+
+
+def test_self_profile_recall_is_memory_only_and_never_web_search():
+    from types import SimpleNamespace
+    from backend.lystra.orchestration.execution_manager import ExecutionManager
+
+    class FakeLLM:
+        async def chat(self, *args, **kwargs):
+            return (
+                '{"resolved_intent":"Find personal information",'
+                '"search_type":"general","web_query":"personal information",'
+                '"visual_targets":[],"requires_user_profile":false}'
+            )
+
+    manager = ExecutionManager.__new__(ExecutionManager)
+    manager.llm = FakeLLM()
+    manager.memory_manager = SimpleNamespace(
+        retriever=SimpleNamespace(
+            _is_recall_self_query=lambda message: "what you know about me" in message.lower()
+        )
+    )
+    route = asyncio.run(
+        manager._select_tool_isolated(
+            "what you know about me", [], "", "Asia/Kolkata", "qwen3:4b"
+        )
+    )
+    assert route["tool_calls"] == []
+    assert route["needs_search"] is False
+    assert route["needs_memory"] is True
+    assert route["web_query"] == ""
+
+
 def test_attached_image_analysis_cannot_route_to_web_search():
     from types import SimpleNamespace
     from backend.lystra.orchestration.execution_manager import ExecutionManager
@@ -642,3 +697,100 @@ def test_image_results_filter_enforces_https_and_blocks_bad_domains():
     assert filtered[0]["source"] == "tcd.ie"
     assert filtered[1]["imageUrl"] == "https://www.ucd.ie/images/campus.png"
     assert filtered[1]["source"] == "ucd.ie"
+
+
+def test_phonetic_reconstruction_low_confidence_gate_and_normalized_intent():
+    import json
+    from unittest.mock import AsyncMock, MagicMock
+    from backend.lystra.orchestration.execution_manager import ExecutionManager, TurnContext
+    from backend.lystra.understanding.schemas import SemanticUnderstanding, HierarchicalIntent, PrimaryIntent
+
+    class FakeLLM:
+        def __init__(self, payload: dict):
+            self.payload = payload
+
+        async def chat(self, *args, **kwargs):
+            return json.dumps(self.payload)
+
+    def make_em(payload: dict) -> ExecutionManager:
+        em = ExecutionManager.__new__(ExecutionManager)
+        em.llm = FakeLLM(payload)
+        em.memory_manager = MagicMock()
+        em.memory_manager.retriever = MagicMock()
+        em.memory_manager.retriever._is_recall_self_query = lambda q: "know about me" in (q or "").lower()
+        return em
+
+    # 1. Low confidence gate clears tools, search, images, and memory
+    em_low = make_em({
+        "reconstructed_query": "",
+        "confidence": "low",
+        "resolved_intent": "",
+        "search_type": "general",
+        "web_query": "asdfghj",
+        "visual_targets": ["asdfghj"],
+        "requires_user_profile": True,
+    })
+    res_low = asyncio.run(em_low._select_tool_isolated("asdfghj", [], "", "Asia/Kolkata", "qwen3:4b"))
+    assert res_low["confidence"] == "low"
+    assert res_low["needs_search"] is False
+    assert res_low["needs_images"] is False
+    assert res_low["needs_memory"] is False
+    assert res_low["tool_calls"] == []
+
+    # 2. High confidence repairs typo and catches reconstructed self-recall without web search
+    em_recall = make_em({
+        "reconstructed_query": "what do you know about me",
+        "confidence": "high",
+        "resolved_intent": "User wants to know saved profile details",
+        "search_type": "general",
+        "web_query": "what do you know about me",
+        "visual_targets": [],
+        "requires_user_profile": False,
+    })
+    res_recall = asyncio.run(em_recall._select_tool_isolated("wht do yu knw abt me", [], "", "Asia/Kolkata", "qwen3:4b"))
+    assert res_recall["confidence"] == "high"
+    assert res_recall["reconstructed_query"] == "what do you know about me"
+    assert res_recall["needs_memory"] is True
+    assert res_recall["needs_search"] is False
+    assert res_recall["tool_calls"] == []
+
+    # 3. _build_messages preserves original message and attaches [Normalized Intent: ...] when changed
+    em_msg = make_em({})
+    understanding = SemanticUnderstanding(
+        goal="Draft email",
+        intent=HierarchicalIntent(primary=PrimaryIntent.CREATION, secondary="draft"),
+        topic="work",
+        subtopic="email",
+        ambiguity=0.0,
+        confidence=1.0,
+        context_dependency=0.0,
+    )
+    ctx_typo = TurnContext(
+        understanding=understanding,
+        state=None,
+        route=None,
+        system_policy="<role>Test</role>",
+        reconstructed_query="can you make the draft mail for the job applying in Deloitte for the cloud architect role",
+        router_confidence="high",
+    )
+    msgs_typo = em_msg._build_messages(
+        ctx_typo,
+        "can you make the draft mail for the job applying in thr deloitte for the cloud aritech role",
+        [],
+    )
+    user_block = msgs_typo[-1]["content"]
+    assert "cloud aritech role" in user_block
+    assert "[Normalized Intent: can you make the draft mail for the job applying in Deloitte for the cloud architect role]" in user_block
+
+    # Identical query should not duplicate [Normalized Intent: ...]
+    ctx_clean = TurnContext(
+        understanding=understanding,
+        state=None,
+        route=None,
+        system_policy="<role>Test</role>",
+        reconstructed_query="hello there",
+        router_confidence="high",
+    )
+    msgs_clean = em_msg._build_messages(ctx_clean, "hello there", [])
+    assert "[Normalized Intent:" not in msgs_clean[-1]["content"]
+

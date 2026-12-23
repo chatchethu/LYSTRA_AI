@@ -38,4 +38,6 @@ export const settingsClient = {
     ApiClient.delete<{ status: string; deleted_preferences?: number }>("/api/v1/privacy/preferences"),
   deleteChatHistory: () =>
     ApiClient.delete<{ status: string; deleted_conversations?: number }>("/api/v1/privacy/conversations"),
+  deleteAccount: () =>
+    ApiClient.delete<{ status: string; message?: string }>("/api/v1/privacy/account"),
 };

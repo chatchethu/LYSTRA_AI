@@ -70,6 +70,10 @@ services:
         condition: service_started
     env_file:
       - .env
+    environment:
+      # Containers must use the Compose service name; 127.0.0.1 points back
+      # to this container and cannot reach the Ollama container.
+      OLLAMA_BASE_URL: http://ollama:11434
     volumes:
       - ./uploads:/app/uploads
     networks:
@@ -86,6 +90,8 @@ services:
       - redis
     env_file:
       - .env
+    environment:
+      OLLAMA_BASE_URL: http://ollama:11434
     volumes:
       - ./uploads:/app/uploads
     networks:
