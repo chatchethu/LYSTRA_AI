@@ -62,7 +62,7 @@ export function ChatComposer({ onShowAuth }: ChatComposerProps) {
   const isMountedRef = useRef(true);
   const uploadControllersRef = useRef<Set<AbortController>>(new Set());
 
-  const { isAuthenticated } = useAuth();
+  const { isAuthenticated, user } = useAuth();
   const { showErrorToast } = useToast();
 
   const conversationId = useChatStore(state => state.conversationId);
@@ -130,7 +130,7 @@ export function ChatComposer({ onShowAuth }: ChatComposerProps) {
         styleModifier,
         false,
         fileIds,
-        detectUserLocation(),
+        user?.default_location || detectUserLocation(),
         attachmentMeta
       );
     } catch (e: unknown) {
@@ -143,7 +143,7 @@ export function ChatComposer({ onShowAuth }: ChatComposerProps) {
     } finally {
       streamManagerRef.current = null;
     }
-  }, [addMessage]);
+  }, [addMessage, user]);
 
   useEffect(() => {
     const handleOnline = async () => {

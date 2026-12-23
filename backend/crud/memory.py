@@ -45,7 +45,12 @@ class CRUDMemory(CRUDBase[Memory, MemoryCreate, MemoryUpdate]):
         return list(result.scalars().all())
 
     async def find_most_similar_by_embedding(
-        self, db: AsyncSession, user_id: UUID, query_embedding: list[float]
+        self,
+        db: AsyncSession,
+        user_id: UUID,
+        query_embedding: list[float],
+        memory_type: Optional[str] = None,
+        exclude_sources: Optional[list[str]] = None,
     ) -> Optional[tuple[Memory, float]]:
         """Return the closest active, non-expired memory and its cosine similarity (1 - cosine_distance)."""
         now = datetime.now(timezone.utc)
@@ -61,6 +66,10 @@ class CRUDMemory(CRUDBase[Memory, MemoryCreate, MemoryUpdate]):
             .order_by(dist_col)
             .limit(1)
         )
+        if memory_type:
+            query = query.filter(Memory.memory_type == memory_type)
+        if exclude_sources:
+            query = query.filter(Memory.source.not_in(exclude_sources))
         result = await db.execute(query)
         row = result.first()
         if not row:

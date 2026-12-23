@@ -13,6 +13,7 @@ interface User {
   username: string;
   display_name?: string | null;
   timezone?: string | null;
+  default_location?: string | null;
 }
 
 interface AuthContextType {
@@ -72,9 +73,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
-  /** Called after a successful login response — user profile comes from the API response */
+  /** Called after a successful login or profile update — syncs global context immediately */
   const login = useCallback((userData: User) => {
-    setUser(userData);
+    setUser((prev) => ({ ...(prev || {}), ...userData }));
+    try {
+      if (userData.default_location !== undefined) {
+        if (userData.default_location) {
+          localStorage.setItem("lystra_user_location", userData.default_location);
+        } else {
+          localStorage.removeItem("lystra_user_location");
+        }
+      }
+    } catch {}
   }, []);
 
   /** Calls the backend logout endpoint to clear HttpOnly cookies */

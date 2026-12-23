@@ -1,8 +1,9 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { SlidersHorizontal, X, Trash2, Save } from "lucide-react";
-import { DEFAULT_USER_SETTINGS, settingsClient } from "@/lib/api/settings";
+import { SlidersHorizontal, X, RotateCcw, Save } from "lucide-react";
+import clsx from "clsx";
+import { DEFAULT_USER_SETTINGS, LengthOption, ToneOption, settingsClient } from "@/lib/api/settings";
 import { useAuth } from "@/components/auth/AuthProvider";
 import { useToast } from "@/components/ui/ToastContext";
 
@@ -11,14 +12,30 @@ interface CustomInstructionsModalProps {
   onClose: () => void;
 }
 
+const TONE_OPTIONS: { value: ToneOption; label: string }[] = [
+  { value: "concise", label: "Concise & Direct" },
+  { value: "balanced", label: "Balanced" },
+  { value: "casual", label: "Casual" },
+];
+
+const LENGTH_OPTIONS: { value: LengthOption; label: string }[] = [
+  { value: "short", label: "Short" },
+  { value: "standard", label: "Standard" },
+  { value: "detailed", label: "Detailed" },
+];
+
 export function CustomInstructionsModal({ isOpen, onClose }: CustomInstructionsModalProps) {
   const { isAuthenticated } = useAuth();
   const { showToast, showErrorToast } = useToast();
 
-  const [expertiseLevel, setExpertiseLevel] = useState(DEFAULT_USER_SETTINGS.expertise_level);
-  const [preferredLength, setPreferredLength] = useState(DEFAULT_USER_SETTINGS.preferred_length);
-  const [tone, setTone] = useState(DEFAULT_USER_SETTINGS.tone);
+  const [tone, setTone] = useState<ToneOption>(DEFAULT_USER_SETTINGS.tone);
+  const [length, setLength] = useState<LengthOption>(DEFAULT_USER_SETTINGS.length);
   const [customInstructions, setCustomInstructions] = useState("");
+  const [savedState, setSavedState] = useState({
+    tone: DEFAULT_USER_SETTINGS.tone,
+    length: DEFAULT_USER_SETTINGS.length,
+    customInstructions: "",
+  });
   const [isLoading, setIsLoading] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
 
@@ -33,10 +50,13 @@ export function CustomInstructionsModal({ isOpen, onClose }: CustomInstructionsM
       })
       .then((res) => {
         if (!active || !res?.settings) return;
-        setExpertiseLevel(res.settings.expertise_level || "general");
-        setPreferredLength(res.settings.preferred_length || "balanced");
-        setTone(res.settings.tone || "executive");
-        setCustomInstructions(res.settings.custom_instructions || "");
+        const nextTone = res.settings.tone || DEFAULT_USER_SETTINGS.tone;
+        const nextLen = res.settings.length || DEFAULT_USER_SETTINGS.length;
+        const nextCustom = res.settings.custom_instructions || "";
+        setTone(nextTone);
+        setLength(nextLen);
+        setCustomInstructions(nextCustom);
+        setSavedState({ tone: nextTone, length: nextLen, customInstructions: nextCustom });
       })
       .catch((err: unknown) => {
         if (active) console.warn("Failed to load custom instructions:", err instanceof Error ? err.message : err);
@@ -51,6 +71,11 @@ export function CustomInstructionsModal({ isOpen, onClose }: CustomInstructionsM
 
   if (!isOpen) return null;
 
+  const isDirty =
+    tone !== savedState.tone ||
+    length !== savedState.length ||
+    customInstructions.trim() !== savedState.customInstructions.trim();
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isAuthenticated) {
@@ -58,18 +83,20 @@ export function CustomInstructionsModal({ isOpen, onClose }: CustomInstructionsM
       onClose();
       return;
     }
+    if (!isDirty) return;
     setIsSaving(true);
     try {
+      const cleanCustom = customInstructions.trim().slice(0, 500);
       await settingsClient.update({
-        expertise_level: expertiseLevel,
-        preferred_length: preferredLength,
         tone,
-        custom_instructions: customInstructions.trim(),
+        length,
+        custom_instructions: cleanCustom,
       });
-      showToast("Custom instructions saved", "success");
+      setSavedState({ tone, length, customInstructions: cleanCustom });
+      showToast("Saved", "success");
       onClose();
     } catch (err: unknown) {
-      showErrorToast(err instanceof Error && err.message ? err.message : "Failed to save custom instructions");
+      showErrorToast(err instanceof Error && err.message ? err.message : "Failed to save preferences");
     } finally {
       setIsSaving(false);
     }
@@ -80,13 +107,17 @@ export function CustomInstructionsModal({ isOpen, onClose }: CustomInstructionsM
     setIsSaving(true);
     try {
       await settingsClient.clearPreferences();
-      setExpertiseLevel(DEFAULT_USER_SETTINGS.expertise_level);
-      setPreferredLength(DEFAULT_USER_SETTINGS.preferred_length);
       setTone(DEFAULT_USER_SETTINGS.tone);
+      setLength(DEFAULT_USER_SETTINGS.length);
       setCustomInstructions("");
-      showToast("Preferences cleared", "success");
+      setSavedState({
+        tone: DEFAULT_USER_SETTINGS.tone,
+        length: DEFAULT_USER_SETTINGS.length,
+        customInstructions: "",
+      });
+      showToast("Reset to defaults", "success");
     } catch (err: unknown) {
-      showErrorToast(err instanceof Error && err.message ? err.message : "Failed to clear preferences");
+      showErrorToast(err instanceof Error && err.message ? err.message : "Failed to reset preferences");
     } finally {
       setIsSaving(false);
     }
@@ -107,17 +138,17 @@ export function CustomInstructionsModal({ isOpen, onClose }: CustomInstructionsM
             </div>
             <div>
               <h2 id="custom-instructions-title" className="text-lg font-bold text-white">
-                Custom Instructions
+                AI Preferences
               </h2>
               <p className="text-xs text-text-muted">
-                Personalize how LYSTRA tailors responses to your role and style.
+                Customize LYSTRA&apos;s tone, length, and formatting rules.
               </p>
             </div>
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close custom instructions"
+            aria-label="Close AI preferences"
             className="p-1.5 rounded-lg text-text-muted hover:text-white hover:bg-white/5 transition-colors"
           >
             <X className="w-4 h-4" />
@@ -125,80 +156,69 @@ export function CustomInstructionsModal({ isOpen, onClose }: CustomInstructionsM
         </div>
 
         <form onSubmit={handleSave} className="space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div className="space-y-1.5">
-              <label htmlFor="ci-expertise" className="block text-xs font-medium text-text-secondary">
-                Role / Expertise Level
-              </label>
-              <select
-                id="ci-expertise"
-                value={expertiseLevel}
-                onChange={(e) => setExpertiseLevel(e.target.value)}
-                disabled={isLoading}
-                className="w-full bg-black/40 border border-white/10 rounded-xl px-3 py-2 text-sm text-white focus:outline-none focus:border-primary/50"
-              >
-                <option value="general">General Professional</option>
-                <option value="beginner">Beginner</option>
-                <option value="software_engineer">Software Engineer</option>
-                <option value="business_executive">Business Executive</option>
-                <option value="data_analyst">Data Analyst</option>
-                <option value="researcher">Researcher / Student</option>
-              </select>
-            </div>
-
-            <div className="space-y-1.5">
-              <label htmlFor="ci-length" className="block text-xs font-medium text-text-secondary">
-                Preferred Response Length
-              </label>
-              <select
-                id="ci-length"
-                value={preferredLength}
-                onChange={(e) => setPreferredLength(e.target.value)}
-                disabled={isLoading}
-                className="w-full bg-black/40 border border-white/10 rounded-xl px-3 py-2 text-sm text-white focus:outline-none focus:border-primary/50"
-              >
-                <option value="concise">Concise / TL;DR</option>
-                <option value="balanced">Balanced</option>
-                <option value="detailed">Detailed</option>
-              </select>
+          <div className="space-y-1.5">
+            <label className="block text-xs font-medium text-text-secondary">Response Style (Tone)</label>
+            <div className="grid grid-cols-3 gap-2">
+              {TONE_OPTIONS.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  disabled={isLoading}
+                  onClick={() => setTone(opt.value)}
+                  className={clsx(
+                    "px-2.5 py-2 rounded-xl text-xs font-medium border transition-colors",
+                    tone === opt.value
+                      ? "bg-primary/20 text-primary border-primary/40"
+                      : "bg-black/40 text-text-secondary border-white/10 hover:bg-white/5"
+                  )}
+                >
+                  {opt.label}
+                </button>
+              ))}
             </div>
           </div>
 
           <div className="space-y-1.5">
-            <label htmlFor="ci-tone" className="block text-xs font-medium text-text-secondary">
-              Response Tone
-            </label>
-            <select
-              id="ci-tone"
-              value={tone}
-              onChange={(e) => setTone(e.target.value)}
-              disabled={isLoading}
-              className="w-full bg-black/40 border border-white/10 rounded-xl px-3 py-2 text-sm text-white focus:outline-none focus:border-primary/50"
-            >
-              <option value="executive">Executive &amp; Polished</option>
-              <option value="formal">Formal</option>
-              <option value="direct">Direct &amp; Crisp</option>
-              <option value="analytical">Analytical</option>
-            </select>
+            <label className="block text-xs font-medium text-text-secondary">Response Length</label>
+            <div className="grid grid-cols-3 gap-2">
+              {LENGTH_OPTIONS.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  disabled={isLoading}
+                  onClick={() => setLength(opt.value)}
+                  className={clsx(
+                    "px-2.5 py-2 rounded-xl text-xs font-medium border transition-colors",
+                    length === opt.value
+                      ? "bg-primary/20 text-primary border-primary/40"
+                      : "bg-black/40 text-text-secondary border-white/10 hover:bg-white/5"
+                  )}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
           </div>
 
           <div className="space-y-1.5">
-            <label htmlFor="ci-text" className="block text-xs font-medium text-text-secondary">
-              Personal Background &amp; Custom Rules
-            </label>
+            <div className="flex items-center justify-between">
+              <label htmlFor="ci-text" className="block text-xs font-medium text-text-secondary">
+                Custom Instructions
+              </label>
+              <span className="text-[11px] font-mono text-text-muted">
+                {customInstructions.length} / 500
+              </span>
+            </div>
             <textarea
               id="ci-text"
               rows={4}
-              maxLength={2000}
+              maxLength={500}
               value={customInstructions}
-              onChange={(e) => setCustomInstructions(e.target.value)}
+              onChange={(e) => setCustomInstructions(e.target.value.slice(0, 500))}
               disabled={isLoading}
-              placeholder='e.g. "I am a Business Executive. Focus on ROI and strategic impact, avoid deep technical jargon, or always provide Python examples."'
+              placeholder='e.g. "Always answer in concise bullet points."'
               className="w-full bg-black/40 border border-white/10 rounded-xl px-3 py-2.5 text-sm text-white placeholder:text-text-muted/50 focus:outline-none focus:border-primary/50 resize-none"
             />
-            <p className="text-[11px] text-text-muted">
-              Stored solely to personalize your AI responses. You can clear preferences anytime.
-            </p>
           </div>
 
           <div className="flex items-center justify-between pt-2 border-t border-white/10">
@@ -206,10 +226,10 @@ export function CustomInstructionsModal({ isOpen, onClose }: CustomInstructionsM
               type="button"
               onClick={handleClear}
               disabled={isSaving || !isAuthenticated}
-              className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium text-error hover:bg-error/10 border border-error/20 transition-colors disabled:opacity-40"
+              className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium text-text-secondary hover:text-error hover:bg-error/10 border border-white/10 hover:border-error/20 transition-colors disabled:opacity-40"
             >
-              <Trash2 className="w-3.5 h-3.5" />
-              Clear Preferences
+              <RotateCcw className="w-3.5 h-3.5" />
+              Reset to Defaults
             </button>
 
             <div className="flex items-center gap-2">
@@ -222,11 +242,11 @@ export function CustomInstructionsModal({ isOpen, onClose }: CustomInstructionsM
               </button>
               <button
                 type="submit"
-                disabled={isSaving || isLoading}
-                className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-medium bg-primary hover:bg-primary/90 text-white transition-colors disabled:opacity-50"
+                disabled={!isDirty || isSaving || isLoading}
+                className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-medium bg-primary hover:bg-primary/90 text-white transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <Save className="w-3.5 h-3.5" />
-                {isSaving ? "Saving..." : "Save"}
+                {isSaving ? "Saving..." : "Save Changes"}
               </button>
             </div>
           </div>

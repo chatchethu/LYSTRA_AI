@@ -65,11 +65,11 @@ export class StreamManager {
       initialStore.setStreamingStatus("reconnecting");
     }
 
-    let clientTimezone = "";
+    let clientTimezone = "UTC";
     try {
-      clientTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+      clientTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
     } catch {
-      clientTimezone = "";
+      clientTimezone = "UTC";
     }
 
     try {

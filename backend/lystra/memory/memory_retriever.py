@@ -54,8 +54,8 @@ class MemoryRetriever:
         needs_memory: bool = False,
     ) -> List[MemoryObject]:
         """
-        Fetch all stored facts on broad self-queries; otherwise embed the query via
-        nomic-embed-text, keep only facts with cosine similarity >= 0.55, and rank with MemoryRanker.
+        Fetch all stored facts on broad self-queries; otherwise keep the five closest
+        facts whose cosine similarity is at least 0.45.
         """
         memory_required = await self._decide_memory_required(
             current_request, understanding, needs_memory=needs_memory
@@ -63,14 +63,20 @@ class MemoryRetriever:
         if not memory_required:
             return []
 
-        limit = 6
+        limit = 5
         is_recall = self._is_recall_self_query(current_request)
         if is_recall:
             active_memories = await self.storage.fetch_active_memories(user_id)
             if not active_memories:
                 return []
             # Return ALL top active facts directly on self-recall (skip LLM ranker so nothing gets dropped or delayed)
-            selected = sorted(active_memories, key=lambda m: (m.importance * m.confidence), reverse=True)[:15]
+            selected = sorted(
+                active_memories,
+                key=lambda m: (
+                    m.type.value if hasattr(m.type, "value") else str(m.type),
+                    -(m.importance * m.confidence),
+                ),
+            )
         else:
             if hasattr(self.storage, "has_active_memories"):
                 if not await self.storage.has_active_memories(user_id):
@@ -82,34 +88,14 @@ class MemoryRetriever:
             try:
                 query_embedding = await self.llm.embed(current_request)
                 semantic_hits = await self.storage.search_by_embedding(
-                    user_id, query_embedding, limit=limit, threshold=0.55
+                    user_id, query_embedding, limit=limit, threshold=0.45
                 )
             except Exception as e:
                 logger.warning("rag_search_failed", error=str(e))
                 semantic_hits = []
 
-            # Always include core high-importance profile facts (max 6) so short or
-            # ambiguous prompts (e.g., "draft an SOP", "write an email") still see
-            # the user's background, goals, and context even if embedding similarity is low.
+            # Core importance never bypasses the router or similarity threshold.
             selected = list(semantic_hits)
-            seen_ids = {m.id for m in selected if m.id}
-            try:
-                if hasattr(self.storage, "fetch_core_memories"):
-                    core_facts = await self.storage.fetch_core_memories(user_id, min_importance=0.75, limit=6)
-                else:
-                    active_all = await self.storage.fetch_active_memories(user_id)
-                    core_facts = sorted(
-                        (m for m in active_all if (m.importance or 0.0) >= 0.75),
-                        key=lambda m: ((m.importance or 0.0) * (m.confidence or 0.0)),
-                        reverse=True,
-                    )[:6]
-                for mem in core_facts:
-                    if mem.id and mem.id not in seen_ids:
-                        seen_ids.add(mem.id)
-                        selected.append(mem)
-            except Exception as e:
-                logger.warning("core_memory_fetch_failed", error=str(e))
-
             if selected:
                 selected = await self.ranker.rank_for_context(current_request, selected)
 

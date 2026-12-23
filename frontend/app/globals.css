@@ -135,6 +135,14 @@
   }
 }
 
+html[data-density="compact"] .group.relative.flex.w-full.py-5 {
+  padding-block: 0.6rem;
+}
+
+html[data-density="compact"] .user-message-container {
+  max-width: 85%;
+}
+
 @keyframes gradientX {
   0%, 100% {
     background-position: 0% 50%;

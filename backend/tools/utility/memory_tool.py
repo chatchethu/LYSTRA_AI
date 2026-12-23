@@ -60,17 +60,28 @@ class RememberTool(BaseTool):
                 key=f"tool_{key_hash}",
                 value=clean_content,
                 importance=max(0.0, min(1.0, float(importance))),
-                confidence=0.95,
-                source=MemorySource.EXPLICIT,
+                confidence=1.0,
+                source=MemorySource.MANUAL,
                 status=MemoryStatus.ACTIVE,
                 embedding=embedding,
             )
-            similar = await storage.find_similar_memory(str(user_id), embedding, threshold=0.88) if embedding else None
+            similar = (
+                await storage.find_similar_memory(
+                    str(user_id),
+                    embedding,
+                    threshold=0.85,
+                    memory_type=mem_obj.type.value,
+                    exclude_manual=True,
+                )
+                if embedding
+                else None
+            )
             if similar and similar.id:
                 similar.value = clean_content
                 similar.embedding = embedding
                 similar.importance = max(similar.importance, mem_obj.importance)
-                similar.confidence = max(similar.confidence, mem_obj.confidence)
+                similar.confidence = 1.0
+                similar.source = MemorySource.MANUAL
                 similar.status = MemoryStatus.UPDATED
                 await storage.update_memory(similar)
                 action = "updated"

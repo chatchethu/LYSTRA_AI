@@ -172,6 +172,19 @@ async def delete_chat_history(
     return {"status": "deleted", "deleted_conversations": result.rowcount or 0}
 
 
+@router.delete("/memories")
+async def reset_memories(
+    db: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+):
+    """Wipes all vector memories owned by the authenticated user while keeping chat history intact."""
+    result = await db.execute(
+        delete(Memory).where(Memory.user_id == current_user.id)
+    )
+    await db.commit()
+    return {"status": "deleted", "deleted_memories": result.rowcount or 0}
+
+
 @router.delete("/preferences")
 async def clear_preferences(
     db: AsyncSession = Depends(get_db_session),

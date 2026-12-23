@@ -189,12 +189,35 @@ async def add_memory(
         logger.warning("manual_memory_embed_failed", user_id=str(user.id), error=str(e))
 
     enc = MemoryEncryption()
+    if embedding:
+        match = await crud_memory.find_most_similar_by_embedding(
+            db,
+            user_id=user.id,
+            query_embedding=embedding,
+            memory_type=norm_type,
+        )
+        if match and match[1] >= 0.85:
+            existing = match[0]
+            existing.content = enc.encrypt(plain_content)
+            existing.importance = max(0.0, min(1.0, float(memory_in.importance)))
+            existing.confidence = 1.0
+            existing.source = "manual"
+            existing.embedding = embedding
+            existing.status = "active"
+            existing.updated_at = datetime.now(timezone.utc)
+            await _log_audit(db, user.id, "memory_updated", existing.id, {"source": "manual", "deduplicated": True})
+            await db.commit()
+            await db.refresh(existing)
+            return _to_decrypted_response(existing, enc)
+
     obj_in = MemoryCreate(
         user_id=user.id,
         content=enc.encrypt(plain_content),
         memory_type=norm_type,
         importance=max(0.0, min(1.0, float(memory_in.importance))),
-        source=memory_in.source or "manual",
+        # This endpoint is the user's manual teach action. Never accept a
+        # client-provided source that could disguise or weaken manual entries.
+        source="manual",
         confidence=1.0,
         status="active",
         embedding=embedding,

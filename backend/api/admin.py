@@ -1,48 +1,15 @@
 import uuid
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import select, func
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.auth.dependencies import get_current_active_superuser
 from backend.db.session import get_db
 from backend.db.models.audit_log import AuditLog
-from backend.db.models.conversation import Conversation
-from backend.db.models.file import File
-from backend.db.models.memory import Memory
 from backend.db.models.task import Task
 from backend.db.models.user import User
 
 router = APIRouter(tags=["admin"])
-
-
-@router.get("/api/v1/metrics/audit-logs")
-async def view_audit_logs(
-    limit: int = Query(default=50, ge=1, le=200),
-    offset: int = Query(default=0, ge=0),
-    admin: User = Depends(get_current_active_superuser),
-    db: AsyncSession = Depends(get_db),
-) -> list[dict]:
-    stmt = (
-        select(AuditLog)
-        .order_by(AuditLog.created_at.desc())
-        .offset(offset)
-        .limit(limit)
-    )
-    rows = (await db.execute(stmt)).scalars().all()
-    return [
-        {
-            "id": str(row.id),
-            "user_id": str(row.user_id) if row.user_id else None,
-            "action": row.action,
-            "resource_type": row.resource_type,
-            "resource_id": row.resource_id,
-            "details": row.details,
-            "ip_address": row.ip_address,
-            "request_id": row.request_id,
-            "created_at": row.created_at.isoformat() if row.created_at else None,
-        }
-        for row in rows
-    ]
 
 
 @router.get("/api/v1/users")
@@ -68,34 +35,6 @@ async def list_users(
         }
         for u in rows
     ]
-
-
-@router.get("/api/v1/metrics")
-async def get_system_metrics(
-    admin: User = Depends(get_current_active_superuser),
-    db: AsyncSession = Depends(get_db),
-) -> dict:
-    users_count = (await db.execute(select(func.count(User.id)))).scalar_one()
-    active_users = (
-        await db.execute(select(func.count(User.id)).where(User.is_active.is_(True)))
-    ).scalar_one()
-    conversations_count = (await db.execute(select(func.count(Conversation.id)))).scalar_one()
-    memories_count = (await db.execute(select(func.count(Memory.id)))).scalar_one()
-    files_count = (await db.execute(select(func.count(File.id)))).scalar_one()
-    active_tasks = (
-        await db.execute(
-            select(func.count(Task.id)).where(Task.status.in_(["pending", "running", "in_progress"]))
-        )
-    ).scalar_one()
-    return {
-        "status": "ok",
-        "users_total": users_count,
-        "users_active": active_users,
-        "conversations_total": conversations_count,
-        "memories_total": memories_count,
-        "files_total": files_count,
-        "active_tasks": active_tasks,
-    }
 
 
 @router.get("/api/v1/agent/tasks/admin")
@@ -157,11 +96,3 @@ async def deactivate_user(
     return {"status": "success", "user_id": str(target.id), "is_active": False}
 
 
-@router.get("/api/v1/metrics/evaluation/run")
-async def run_evaluation_suite(admin: User = Depends(get_current_active_superuser)) -> dict:
-    from backend.evaluation.evaluator import AgentEvaluator
-    from backend.evaluation.test_runner import TestRunner
-
-    runner = TestRunner(AgentEvaluator(), None)
-    results = await runner.run_all()
-    return results

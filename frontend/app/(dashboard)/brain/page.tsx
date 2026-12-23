@@ -450,7 +450,7 @@ export default function BrainPage() {
                             <button
                               type="button"
                               onClick={() => startEdit(mem)}
-                              className="opacity-0 group-hover:opacity-100 p-1.5 hover:bg-white/10 text-text-muted hover:text-white rounded-md transition-all"
+                              className="p-1.5 hover:bg-white/10 text-text-muted hover:text-white rounded-md transition-all"
                               title="Edit this memory"
                               aria-label="Edit this memory"
                             >
@@ -459,7 +459,7 @@ export default function BrainPage() {
                             <button
                               type="button"
                               onClick={() => handleDelete(mem.id)}
-                              className="opacity-0 group-hover:opacity-100 p-1.5 hover:bg-error/10 hover:text-error text-text-muted rounded-md transition-all"
+                              className="p-1.5 hover:bg-error/10 hover:text-error text-text-muted rounded-md transition-all"
                               title="Forget this memory"
                               aria-label="Forget this memory"
                             >

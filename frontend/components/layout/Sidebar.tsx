@@ -9,8 +9,6 @@ import {
   Trash2,
   MessageSquare,
   Settings,
-  SlidersHorizontal,
-  Activity,
   BrainCircuit,
   LogOut,
   LogIn,
@@ -25,7 +23,6 @@ import { useDebounce } from "@/hooks/useDebounce";
 import { Skeleton } from "@/components/ui/Skeleton";
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/DropdownMenu";
 import { Dialog, DialogContent, DialogTrigger, DialogClose } from "@/components/ui/Dialog";
-import { CustomInstructionsModal } from "@/components/settings/CustomInstructionsModal";
 
 import { Conversation } from "@/types/chat";
 
@@ -44,7 +41,6 @@ export function Sidebar({ onCloseMobile }: SidebarProps) {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
   const [isLoadingConvs, setIsLoadingConvs] = useState(false);
-  const [showCustomInstructions, setShowCustomInstructions] = useState(false);
   const [renamingConv, setRenamingConv] = useState<Conversation | null>(null);
   const [renameTitle, setRenameTitle] = useState("");
   const debouncedSearchQuery = useDebounce(searchQuery, 300);
@@ -368,21 +364,6 @@ export function Sidebar({ onCloseMobile }: SidebarProps) {
           <BrainCircuit className="w-4 h-4" />
           LYSTRA Brain
         </Link>
-        <Link href="/metrics" className={clsx(
-          "flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-all",
-          pathname.startsWith("/metrics") ? "bg-primary/10 text-primary" : "text-white/40 hover:text-white/70 hover:bg-white/[0.04]"
-        )}>
-          <Activity className="w-4 h-4" />
-          Metrics
-        </Link>
-        <button
-          type="button"
-          onClick={() => setShowCustomInstructions(true)}
-          className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium text-white/40 hover:text-white/70 hover:bg-white/[0.04] transition-all"
-        >
-          <SlidersHorizontal className="w-4 h-4" />
-          Custom Instructions
-        </button>
         <Link href="/settings" className={clsx(
           "flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-all",
           pathname.startsWith("/settings") ? "bg-primary/10 text-primary" : "text-white/40 hover:text-white/70 hover:bg-white/[0.04]"
@@ -391,10 +372,6 @@ export function Sidebar({ onCloseMobile }: SidebarProps) {
           Settings
         </Link>
       </div>
-      <CustomInstructionsModal
-        isOpen={showCustomInstructions}
-        onClose={() => setShowCustomInstructions(false)}
-      />
       <Dialog open={renamingConv !== null} onOpenChange={(open) => { if (!open) setRenamingConv(null); }}>
         <DialogContent title="Rename Conversation" description="Enter a new title for this conversation.">
           <form onSubmit={handleSaveRename} className="space-y-4 mt-2">

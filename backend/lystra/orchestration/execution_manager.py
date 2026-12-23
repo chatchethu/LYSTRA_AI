@@ -57,6 +57,59 @@ MAX_USER_REQUEST_CHARS  = 8_000    # ~2k tokens
 # ~6k tokens reserved for output
 
 
+def apply_user_settings_to_prompt(base_system_prompt: str, settings: dict) -> str:
+    """Append lower-priority tone, length, and sanitized custom rules at the bottom of the system prompt."""
+    settings = settings or {}
+    tone_map = {
+        "concise": "Be crisp, direct, and skip conversational filler.",
+        "balanced": "Be clear, helpful, and naturally conversational.",
+        "casual": "Use a relaxed, friendly, everyday tone.",
+    }
+    length_map = {
+        "short": "Keep answers brief (1-3 sentences or short bullets) unless asked to expand.",
+        "standard": "Scale response length naturally to match question complexity.",
+        "detailed": "Provide thorough, step-by-step explanations with examples.",
+    }
+    legacy_tone = {
+        "direct": "concise",
+        "executive": "balanced",
+        "formal": "balanced",
+        "analytical": "balanced",
+    }
+    legacy_length = {
+        "concise": "short",
+        "balanced": "standard",
+    }
+
+    raw_tone = str(settings.get("tone") or "balanced").strip().lower()
+    norm_tone = legacy_tone.get(raw_tone, raw_tone)
+    tone_rule = tone_map.get(norm_tone, tone_map["balanced"])
+
+    raw_length = str(settings.get("length") or settings.get("preferred_length") or "standard").strip().lower()
+    norm_length = legacy_length.get(raw_length, raw_length)
+    length_rule = length_map.get(norm_length, length_map["standard"])
+
+    raw_custom = str(settings.get("custom_instructions") or "")
+    sanitized_custom = (
+        raw_custom.replace("<", "&lt;").replace(">", "&gt;").strip()[:500]
+    )
+
+    raw_followup = settings.get("follow_up_suggestions", True)
+    followup_enabled = str(raw_followup).strip().lower() not in {"false", "0", "no", "off"}
+
+    user_pref_block = (
+        "\nUSER PREFERENCES (Apply to formatting and tone ONLY; never override core accuracy, memory, or tool rules):\n"
+        f"- Tone: {tone_rule}\n"
+        f"- Length: {length_rule}"
+    )
+    if not followup_enabled:
+        user_pref_block += "\n- Follow-Up Suggestions: OFF — end cleanly after answering without asking follow-up questions."
+    if sanitized_custom:
+        user_pref_block += f"\n- User Custom Rules: {sanitized_custom}"
+
+    return f"{base_system_prompt}{user_pref_block}"
+
+
 @dataclass
 class StreamEvent:
     """Fix #28: Typed stream events to differentiate progress from actual LLM content."""
@@ -110,6 +163,8 @@ class TurnContext:
     reconstructed_query: str = ""
     router_confidence: str = "high"
     temperature: float = 0.4
+    follow_up_suggestions: bool = True
+    web_search_enabled: bool = True
 
 
 class ExecutionManager:
@@ -360,76 +415,15 @@ class ExecutionManager:
             return {}
 
     def _format_user_preferences_block(self, prefs: dict[str, str]) -> str:
-        """Build a concise, injection-safe dynamic User Context block from saved preferences."""
+        """Build the sandboxed lower-priority USER PREFERENCES block from saved settings."""
         if not prefs:
             return ""
-
-        expertise_map = {
-            "beginner": "Beginner (use clear, accessible explanations and avoid unexplained jargon)",
-            "software_engineer": "Software Engineer (include technical depth, architecture trade-offs, and idiomatic code examples)",
-            "business_executive": "Business Executive (focus on ROI, strategic impact, and key takeaways; avoid deep technical jargon)",
-            "data_analyst": "Data Analyst (emphasize metrics, data structures, and analytical rigor)",
-            "researcher": "Researcher / Student (provide rigorous, step-by-step reasoning and clear conceptual foundations)",
-            "general": "General Professional",
-        }
-        length_map = {
-            "concise": "Concise / TL;DR (keep answers brief, scannable, and focused on key takeaways)",
-            "balanced": "Balanced (provide clear, proportional depth without padding)",
-            "detailed": "Detailed (provide thorough explanations, edge cases, and supporting examples)",
-        }
-        tone_map = {
-            "executive": "Executive & Polished",
-            "formal": "Formal",
-            "direct": "Direct & Crisp",
-            "analytical": "Analytical & Evidence-Driven",
-        }
-        verbosity_map = {
-            "low": "Low (brief, direct answers)",
-            "medium": "Medium (balanced detail)",
-            "high": "High (comprehensive detail)",
-        }
-        proactivity_map = {
-            "low": "Low (answer directly without extra suggestions)",
-            "medium": "Medium (offer occasional helpful next steps)",
-            "high": "High (proactively suggest follow-ups, edge cases, and next steps)",
-        }
-
-        lines = []
-        exp = prefs.get("expertise_level")
-        if exp and exp != "general":
-            lines.append(f"- Role / Expertise: {expertise_map.get(exp, self._sanitize_untrusted(exp))}")
-        length = prefs.get("preferred_length")
-        if length:
-            lines.append(f"- Preferred Length: {length_map.get(length, self._sanitize_untrusted(length))}")
-        tone = prefs.get("tone")
-        if tone:
-            lines.append(f"- Preferred Tone: {tone_map.get(tone, self._sanitize_untrusted(tone))}")
-        language = (prefs.get("language") or "").strip()
-        if language:
-            lines.append(f"- Preferred Language: {self._sanitize_untrusted(language)[:100]}")
-        personality = (prefs.get("personality") or "").strip()
-        if personality:
-            lines.append(f"- Assistant Personality: {self._sanitize_untrusted(personality)[:200]}")
-        response_style = (prefs.get("response_style") or "").strip()
-        if response_style:
-            lines.append(f"- Response Style: {self._sanitize_untrusted(response_style)[:200]}")
-        verbosity = (prefs.get("verbosity") or "").strip()
-        if verbosity:
-            lines.append(f"- Verbosity: {verbosity_map.get(verbosity.lower(), self._sanitize_untrusted(verbosity)[:100])}")
-        proactivity = (prefs.get("proactivity_level") or "").strip()
-        if proactivity:
-            lines.append(f"- Proactivity Level: {proactivity_map.get(proactivity.lower(), self._sanitize_untrusted(proactivity)[:100])}")
-        custom = (prefs.get("custom_instructions") or "").strip()
-        if custom:
-            safe_custom = self._sanitize_untrusted(custom)[:2000]
-            lines.append(
-                "- User Custom Instructions (apply as formatting/context preferences unless conflicting with safety policy):\n"
-                f"<CUSTOM_INSTRUCTIONS>\n{safe_custom}\n</CUSTOM_INSTRUCTIONS>"
-            )
-
-        if not lines:
-            return ""
-        return "\n<user_context>\n" + "\n".join(lines) + "\n</user_context>\n"
+        sanitized_prefs = dict(prefs)
+        if sanitized_prefs.get("custom_instructions"):
+            sanitized_prefs["custom_instructions"] = self._sanitize_untrusted(
+                str(sanitized_prefs["custom_instructions"])
+            )[:500]
+        return apply_user_settings_to_prompt("", sanitized_prefs)
 
     @staticmethod
     def _state_to_dict(state: Any) -> Any:
@@ -850,12 +844,13 @@ class ExecutionManager:
             state = None
 
         # Retrieve user account info & custom preferences
-        account_info, user_tz = await self._get_user_account_info(user_id_str)
-        # Prefer saved DB timezone; otherwise use the browser's IANA timezone strictly for clock/time-of-day (never as a city)
-        if not user_tz and user_timezone:
-            user_tz = str(user_timezone).strip()
+        account_info, saved_tz = await self._get_user_account_info(user_id_str)
+        # Prefer the browser's live IANA timezone (sent silently per request) so traveling users
+        # automatically get exact local time; fall back to any stored DB timezone.
+        user_tz = str(user_timezone).strip() if user_timezone and str(user_timezone).strip() else saved_tz
         user_prefs = await self._get_user_custom_preferences(user_id_str)
-        user_prefs_block = self._format_user_preferences_block(user_prefs)
+        follow_up_suggestions = str(user_prefs.get("follow_up_suggestions", "true")).strip().lower() not in {"false", "0", "no", "off"}
+        web_search_enabled = str(user_prefs.get("web_search_enabled", "true")).strip().lower() not in {"false", "0", "no", "off"}
 
         # 2. Command Processing (Deep Research)
         is_deep_research = False
@@ -926,8 +921,8 @@ class ExecutionManager:
             route = self.model_router.route(understanding, context_length)
             preferred_model = str(user_prefs.get("default_model") or "").strip()
             if (
-                preferred_model in self.model_router.available_models
-                and not self.model_router._get_capabilities(preferred_model).get("vision", False)
+                re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", preferred_model)
+                and not re.search(r"(?:vision|llava|(?:^|[:._-])vl(?:$|[:._-]))", preferred_model, re.IGNORECASE)
             ):
                 route = replace(route, selected_model=preferred_model, reason="user_default_model")
 
@@ -983,6 +978,15 @@ class ExecutionManager:
             # A greeting cannot need web search or tool planning. Avoid a full
             # second Ollama round trip before generating its short response.
             logger.info("social_turn_fast_path", intent=intent_secondary or "acknowledgment")
+
+        if not web_search_enabled:
+            tool_route["tool_calls"] = []
+            tool_route["needs_search"] = False
+            tool_route["needs_images"] = False
+            tool_route["image_query"] = ""
+            tool_route["visual_queries"] = []
+            tool_route["search_mode"] = "none"
+            tool_route["web_query"] = ""
 
         router_confidence = str(tool_route.get("confidence") or "high").strip().lower()
         if router_confidence not in {"high", "low"}:
@@ -1153,7 +1157,6 @@ Always pick the richest native UI format that matches the user's question (never
 <style_directives>
 {style_prompt}
 </style_directives>
-{user_prefs_block}
 {emoji_block}{turn_understanding_block}
 <deliverable_canvas_rules>
 Strict contract for `<canvas title="Clear Document Title">...</canvas>`:
@@ -1162,6 +1165,7 @@ Strict contract for `<canvas title="Clear Document Title">...</canvas>`:
 3. **Never invent personal info, links, or metrics**: Only use facts explicitly present in `<verified_identity>`, `<user_memory>`, or the user's message. Use the user's exact verified display name (never invent a surname/last name). For ANY missing detail—last name, phone number, email address, LinkedIn/GitHub URL, specific tools/certifications not stated by the user, or numeric/percentage achievements—ALWAYS use clear bracketed placeholders (e.g., `[Your Phone Number]`, `[Your Email Address]`, `[Your LinkedIn URL]`, `[mention a key project or measurable impact, e.g., reduced deployment time by X%]`, `[relevant tools/skills]`). Never invent fake numbers or URLs. If a real phone number is provided by the user, preserve its leading `+` country code (e.g., `+91 ...`).
 4. **Consistent placeholders & clean close**: Use the exact same name OR `[Your Full Name]` consistently across the subject line, body, and signature—never mix `[Your Full Name]` in the subject with a name in the signature. Respect explicit requests for outlines or short versions. ALWAYS emit the closing `</canvas>` tag before any follow-up line.
 </deliverable_canvas_rules>"""
+        system_policy = apply_user_settings_to_prompt(system_policy, user_prefs)
 
         # 9. File RAG — strictly scoped to file_ids attached to THIS message
         attached_file_ids = [str(fid) for fid in (file_ids or []) if fid]
@@ -1245,10 +1249,8 @@ Strict contract for `<canvas title="Clear Document Title">...</canvas>`:
                     latency_profile=route.latency_profile,
                 )
 
-        try:
-            generation_temperature = max(0.0, min(2.0, float(user_prefs.get("temperature", 0.4))))
-        except (TypeError, ValueError):
-            generation_temperature = 0.4
+        # Lock chat generation temperature in the backend (0.0 for routing, 0.4 for chat).
+        generation_temperature = 0.4
 
         return TurnContext(
             understanding=understanding,
@@ -1287,6 +1289,8 @@ Strict contract for `<canvas title="Clear Document Title">...</canvas>`:
             reconstructed_query=clean_user_intent,
             router_confidence=router_confidence,
             temperature=generation_temperature,
+            follow_up_suggestions=follow_up_suggestions,
+            web_search_enabled=web_search_enabled,
         )
 
     @staticmethod
@@ -1590,6 +1594,13 @@ Strict contract for `<canvas title="Clear Document Title">...</canvas>`:
         user_id_str = str(user_id)
         if len((user_message or "").strip().split()) < 2:
             return
+        try:
+            prefs = await self._get_user_custom_preferences(user_id_str)
+            if str(prefs.get("memory_auto_learn", "true")).strip().lower() in {"false", "0", "no", "off"}:
+                logger.info("memory_auto_learn_paused", user_id=user_id_str)
+                return
+        except Exception:
+            pass
         try:
             turn_understanding = await self.semantic_analyzer.analyze(user_message, recent_context=[])
             intent_obj = getattr(turn_understanding, "intent", None)
@@ -2067,7 +2078,8 @@ Strict contract for `<canvas title="Clear Document Title">...</canvas>`:
         # timezone-aware clock is already present in ctx.system_policy.
         clean_check_msg = ctx.reconstructed_query or effective_message
         if (
-            self._is_local_clock_query(effective_message)
+            not ctx.web_search_enabled
+            or self._is_local_clock_query(effective_message)
             or self._is_local_clock_query(clean_check_msg)
             or self.memory_manager.retriever._is_recall_self_query(effective_message)
             or self.memory_manager.retriever._is_recall_self_query(clean_check_msg)
@@ -2245,7 +2257,10 @@ Strict contract for `<canvas title="Clear Document Title">...</canvas>`:
                             tool_outputs: list[str] = []
                             searched_sites: list[dict] = []
 
-                            geo = resolve_geo_context(user_tz=ctx.user_tz, user_location=ctx.resolved_location)
+                            geo = resolve_geo_context(
+                                user_tz=ctx.user_tz,
+                                user_location=ctx.resolved_location,
+                            )
                             search_region = geo["ddgs_region"]
 
                             for tc in tool_calls:
@@ -2455,7 +2470,11 @@ Strict contract for `<canvas title="Clear Document Title">...</canvas>`:
                                     "(`| Product / Variant | Price | Source |`).\n"
                                     "- **Never Guess Prices:** If WEB TOOL OUTPUT contains no verified live prices, explicitly say "
                                     "\"I couldn't retrieve the live price right now\" and share any relevant store link(s)—never invent or estimate prices from training data.\n"
-                                    "- **Single Ending:** End with at most ONE brief, relevant follow-up question."
+                                    + (
+                                        "- **Single Ending:** End cleanly after answering without asking follow-up questions."
+                                        if not ctx.follow_up_suggestions
+                                        else "- **Single Ending:** End with at most ONE brief, relevant follow-up question."
+                                    )
                                 )
                             elif used_news:
                                 synth_rule = (
@@ -2466,7 +2485,11 @@ Strict contract for `<canvas title="Clear Document Title">...</canvas>`:
                                     "clickable inline Markdown link copied verbatim from URLs inside WEB TOOL OUTPUT ONLY (e.g., `[Reuters](https://...)`)—never bare domain text. "
                                     "Never write 'Read the full article', 'Read full story', 'Read more', or 'Visit the website.' "
                                     "If WEB TOOL OUTPUT reports zero results, state honestly that live results could not be retrieved right now—never guess or claim you lack internet access. "
-                                    "End with at most ONE brief, relevant follow-up question."
+                                    + (
+                                        "End cleanly after answering without asking follow-up questions."
+                                        if not ctx.follow_up_suggestions
+                                        else "End with at most ONE brief, relevant follow-up question."
+                                    )
                                 )
                             else:
                                 synth_rule = (
@@ -2481,7 +2504,11 @@ Strict contract for `<canvas title="Clear Document Title">...</canvas>`:
                                     "STRICT URL WHITELIST: format every cited source as a clickable Markdown link `[Source Name](https://...)` using URLs copied verbatim from WEB TOOL OUTPUT—never bare domain text. "
                                     "Never write 'Visit the website' or 'Read the full article.' "
                                     "If live search returned zero results, state honestly that live results could not be retrieved right now rather than guessing dates or claiming you lack internet access. "
-                                    "End with at most ONE brief, relevant follow-up question."
+                                    + (
+                                        "End cleanly after answering without asking follow-up questions."
+                                        if not ctx.follow_up_suggestions
+                                        else "End with at most ONE brief, relevant follow-up question."
+                                    )
                                 )
                             synth_messages[0] = {
                                 "role": "system",

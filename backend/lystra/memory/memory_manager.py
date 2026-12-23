@@ -241,13 +241,24 @@ class DBMemoryStorage:
             await self._audit(db, memory.user_id, "memory_created", mem.id)
             await db.commit()
             
-    async def find_similar_memory(self, user_id: str, embedding: list[float], threshold: float = 0.85) -> Optional[MemoryObject]:
-        """Find an existing active memory whose cosine similarity exceeds threshold."""
+    async def find_similar_memory(
+        self,
+        user_id: str,
+        embedding: list[float],
+        threshold: float = 0.85,
+        memory_type: Optional[str] = None,
+        exclude_manual: bool = False,
+    ) -> Optional[MemoryObject]:
+        """Find a same-category near duplicate, optionally protecting manual entries."""
         if not embedding:
             return None
         async with self._session() as db:
             match = await crud_memory.find_most_similar_by_embedding(
-                db, user_id=uuid.UUID(str(user_id)), query_embedding=embedding
+                db,
+                user_id=uuid.UUID(str(user_id)),
+                query_embedding=embedding,
+                memory_type=memory_type,
+                exclude_sources=[MemorySource.MANUAL.value] if exclude_manual else None,
             )
             if not match:
                 return None
@@ -308,7 +319,10 @@ class MemoryManager:
         telemetry_tasks: List[asyncio.Task] = []
         # Phases 28, 29, 30: User Feedback & Learning
         if understanding:
-            if getattr(understanding, "explicit_feedback", None):
+            if (
+                getattr(understanding, "explicit_feedback", None)
+                and self.extractor._has_explicit_first_person_declaration(message)
+            ):
                 for fb in understanding.explicit_feedback:
                     telemetry_tasks.append(
                         asyncio.create_task(self.telemetry.classify_and_log_feedback(user_id, fb, "explicit"))
@@ -351,8 +365,18 @@ class MemoryManager:
                     except Exception:
                         pass
                     
-                    mems = await get_memories()
-                    conflict = await self.updater.find_semantic_conflict(candidate, mems, self.extractor.llm)
+                    mems = [m for m in await get_memories() if m.source != MemorySource.MANUAL]
+                    conflict = None
+                    if candidate.embedding:
+                        conflict = await self.storage.find_similar_memory(
+                            user_id,
+                            candidate.embedding,
+                            threshold=0.85,
+                            memory_type=MemoryType.PREFERENCE.value,
+                            exclude_manual=True,
+                        )
+                    if conflict is None:
+                        conflict = await self.updater.find_semantic_conflict(candidate, mems, self.extractor.llm)
                     try:
                         if conflict:
                             resolved = self.updater.resolve_conflict(conflict, candidate)
@@ -363,30 +387,6 @@ class MemoryManager:
                     except ValueError as pii_err:
                         logger.warning("explicit_feedback_memory_blocked", user_id=user_id, reason=str(pii_err))
                         
-            if getattr(understanding, "implicit_feedback", None):
-                for feedback in understanding.implicit_feedback:
-                    candidate = MemoryObject(
-                        user_id=user_id, type=MemoryType.PREFERENCE, key="implicit_feedback",
-                        value=feedback, status=MemoryStatus.CANDIDATE, confidence=0.4, importance=0.5,
-                        source=MemorySource.INFERRED
-                    )
-                    try:
-                        candidate.embedding = await self.extractor.llm.embed(str(candidate.value))
-                    except Exception:
-                        pass
-                        
-                    mems = await get_memories()
-                    conflict = await self.updater.find_semantic_conflict(candidate, mems, self.extractor.llm)
-                    try:
-                        if conflict:
-                            resolved = self.updater.resolve_conflict(conflict, candidate)
-                            if not resolved.id: resolved.id = conflict.id
-                            await self.storage.update_memory(resolved)
-                        else:
-                            await self.storage.add_memory(candidate)
-                    except ValueError as pii_err:
-                        logger.warning("implicit_feedback_memory_blocked", user_id=user_id, reason=str(pii_err))
-
         # Skip greetings, farewells, acknowledgments, and self-recall questions
         if intent in ["greeting", "farewell", "acknowledgment"]:
             return
@@ -445,6 +445,7 @@ class MemoryManager:
                 target.metadata["history"] = history[-10:]
                 target.value = fact.value
                 target.type = fact.type
+                target.source = MemorySource.EXPLICIT
                 target.embedding = fact.embedding
                 target.confidence = max(target.confidence, fact.confidence)
                 target.importance = fact.importance
@@ -462,7 +463,13 @@ class MemoryManager:
             similar = None
             if fact.embedding:
                 try:
-                    similar = await self.storage.find_similar_memory(user_id, fact.embedding, threshold=0.88)
+                    similar = await self.storage.find_similar_memory(
+                        user_id,
+                        fact.embedding,
+                        threshold=0.85,
+                        memory_type=fact.type.value if hasattr(fact.type, "value") else str(fact.type),
+                        exclude_manual=True,
+                    )
                 except Exception as e:
                     logger.warning("memory_similarity_check_failed", error=str(e))
 
@@ -473,6 +480,7 @@ class MemoryManager:
                     continue
                 similar.value = fact.value
                 similar.type = fact.type
+                similar.source = fact.source
                 similar.embedding = fact.embedding
                 similar.confidence = max(similar.confidence, fact.confidence)
                 similar.importance = max(similar.importance, fact.importance)

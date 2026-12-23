@@ -30,7 +30,9 @@ class MemoryRanker:
         Phase 13: Semantic Memory Ranking
         Scores retrieved memories against the current user request using semantic relevance.
         """
-        filtered = self.apply_relevance_threshold(candidates, threshold=0.3)
+        # Candidate similarity is already gated by the vector query (>= 0.45).
+        # Importance must not act as a second relevance cutoff for personal facts.
+        filtered = self.apply_relevance_threshold(candidates, threshold=0.0)
         if not filtered:
             return []
             

@@ -1,231 +1,314 @@
 "use client";
 
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect } from "react";
 import Link from "next/link";
-import { User, Cpu, Database, Wrench, Palette, Key, Save, Trash2, ShieldCheck, Download } from "lucide-react";
+import {
+  User,
+  SlidersHorizontal,
+  Database,
+  Save,
+  RotateCcw,
+  ShieldCheck,
+  Download,
+  Brain,
+  LogOut,
+  ArrowLeft,
+  Eye,
+  EyeOff,
+  AlertTriangle,
+  X,
+} from "lucide-react";
 import clsx from "clsx";
 import { ApiClient, fetchApi } from "@/lib/api/client";
-import { modelsClient } from "@/lib/api/models";
-import { DEFAULT_USER_SETTINGS, UserSettingsData, settingsClient } from "@/lib/api/settings";
+import {
+  DEFAULT_USER_SETTINGS,
+  LengthOption,
+  ToneOption,
+  UserSettingsData,
+  settingsClient,
+} from "@/lib/api/settings";
 import { useAuth } from "@/components/auth/AuthProvider";
 import { useChatStore } from "@/store/chatStore";
 import { useToast } from "@/components/ui/ToastContext";
-
-interface ModelOption {
-  id?: string;
-  name?: string;
-}
-
-interface ToolSummary {
-  name: string;
-  description?: string;
-  risk_level?: string;
-  permission_level?: string;
-}
-
-interface ToolPermissionItem {
-  tool_name: string;
-  level?: string;
-  is_allowed?: boolean;
-  requires_approval?: boolean;
-}
 
 interface UserProfile {
   id: string;
   email: string;
   username: string;
   display_name?: string | null;
-  timezone?: string | null;
 }
 
-function getErrorMessage(err: unknown, fallback: string): string {
-  return err instanceof Error && err.message ? err.message : fallback;
+interface AiPrefState {
+  tone: ToneOption;
+  length: LengthOption;
+  follow_up_suggestions: boolean;
+  web_search_enabled: boolean;
+  custom_instructions: string;
 }
+
+type SettingsTab = "profile" | "ai" | "privacy";
+type DangerModalKind = "clear_chats" | "reset_brain" | "delete_account" | null;
+
+const TONE_OPTIONS: { value: ToneOption; label: string }[] = [
+  { value: "concise", label: "Concise" },
+  { value: "balanced", label: "Balanced" },
+  { value: "casual", label: "Casual" },
+];
+
+const LENGTH_OPTIONS: { value: LengthOption; label: string }[] = [
+  { value: "short", label: "Short" },
+  { value: "standard", label: "Standard" },
+  { value: "detailed", label: "Detailed" },
+];
 
 export default function SettingsPage() {
-  const [activeTab, setActiveTab] = useState("ai");
-  const [models, setModels] = useState<ModelOption[]>([]);
+  const [activeTab, setActiveTab] = useState<SettingsTab>("profile");
+  const [pendingTab, setPendingTab] = useState<SettingsTab | null>(null);
+  const [dangerModal, setDangerModal] = useState<DangerModalKind>(null);
+  const [deleteConfirmText, setDeleteConfirmText] = useState("");
   const [isBusy, setIsBusy] = useState(false);
+
   const { showErrorToast, showToast } = useToast();
   const { user, logout, login } = useAuth();
   const clearChat = useChatStore((state) => state.clearChat);
+
   const [settings, setSettings] = useState<UserSettingsData>(DEFAULT_USER_SETTINGS);
-  const [displayName, setDisplayName] = useState(user?.username || "");
-  const [userTimezone, setUserTimezone] = useState("");
+  const [savedAiPrefs, setSavedAiPrefs] = useState<AiPrefState>({
+    tone: DEFAULT_USER_SETTINGS.tone,
+    length: DEFAULT_USER_SETTINGS.length,
+    follow_up_suggestions: DEFAULT_USER_SETTINGS.follow_up_suggestions,
+    web_search_enabled: DEFAULT_USER_SETTINGS.web_search_enabled,
+    custom_instructions: DEFAULT_USER_SETTINGS.custom_instructions,
+  });
+
+  const [displayName, setDisplayName] = useState(user?.display_name || user?.username || "");
+  const [savedDisplayName, setSavedDisplayName] = useState(user?.display_name || user?.username || "");
   const [userLocation, setUserLocation] = useState("");
+  const [savedLocation, setSavedLocation] = useState("");
   const [newPassword, setNewPassword] = useState("");
-  const [toolsList, setToolsList] = useState<ToolSummary[]>([]);
-  const [permissions, setPermissions] = useState<Record<string, ToolPermissionItem>>({});
-  const [toolsLoaded, setToolsLoaded] = useState(false);
-  const [density, setDensity] = useState<"comfortable" | "compact">("comfortable");
-  const tempDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [showPassword, setShowPassword] = useState(false);
+  const [memoryCount, setMemoryCount] = useState<number | null>(null);
 
   useEffect(() => {
-    if (activeTab !== "tools" || toolsLoaded) return;
     let active = true;
-    Promise.all([
-      ApiClient.get<ToolSummary[]>("/api/v1/tools").catch(() => []),
-      ApiClient.get<{ permissions?: Record<string, string> }>("/api/v1/tools/permissions/me").catch(() => ({ permissions: {} })),
-    ]).then(([tools, perms]) => {
-      if (!active) return;
-      setToolsList(Array.isArray(tools) ? tools : []);
-      const map: Record<string, ToolPermissionItem> = {};
-      for (const [toolName, level] of Object.entries(perms?.permissions || {})) {
-        map[toolName] = { tool_name: toolName, level, is_allowed: true };
-      }
-      setPermissions(map);
-      setToolsLoaded(true);
-    });
+
+    ApiClient.get<UserProfile>("/api/v1/auth/me")
+      .then((profile) => {
+        if (!active) return;
+        login(profile);
+        const nextName = profile.display_name || profile.username || "";
+        setDisplayName(nextName);
+        setSavedDisplayName(nextName);
+      })
+      .catch((error: unknown) =>
+        console.warn("Failed to load account profile:", error instanceof Error ? error.message : error)
+      );
+
+    settingsClient
+      .get()
+      .then((res) => {
+        if (!active || !res?.settings) return;
+        const merged = { ...DEFAULT_USER_SETTINGS, ...res.settings };
+        setSettings(merged);
+        setSavedAiPrefs({
+          tone: merged.tone,
+          length: merged.length,
+          follow_up_suggestions: merged.follow_up_suggestions,
+          web_search_enabled: merged.web_search_enabled,
+          custom_instructions: merged.custom_instructions || "",
+        });
+        const loc = merged.default_location || "";
+        setUserLocation(loc);
+        setSavedLocation(loc);
+        if (user?.id) {
+          login({
+            ...user,
+            default_location: loc,
+          });
+        }
+      })
+      .catch((error: unknown) => console.warn(error instanceof Error ? error.message : error));
+
+    settingsClient
+      .getPrivacySummary()
+      .then((summary) => {
+        if (active && typeof summary?.active_memory_vectors === "number") {
+          setMemoryCount(summary.active_memory_vectors);
+        }
+      })
+      .catch(() => {});
+
     return () => {
       active = false;
     };
-  }, [activeTab, toolsLoaded]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const isPasswordInvalid = newPassword.length > 0 && (newPassword.length < 8 || newPassword.length > 72);
+
+  const isProfileDirty =
+    displayName.trim() !== savedDisplayName.trim() ||
+    userLocation.trim() !== savedLocation.trim() ||
+    newPassword.length > 0;
+
+  const isAiDirty =
+    settings.tone !== savedAiPrefs.tone ||
+    settings.length !== savedAiPrefs.length ||
+    settings.follow_up_suggestions !== savedAiPrefs.follow_up_suggestions ||
+    settings.web_search_enabled !== savedAiPrefs.web_search_enabled ||
+    settings.custom_instructions.trim() !== savedAiPrefs.custom_instructions.trim();
+
+  const hasUnsavedInCurrentTab =
+    (activeTab === "profile" && isProfileDirty) ||
+    (activeTab === "ai" && isAiDirty);
+
+  const handleTabClick = (nextTab: SettingsTab) => {
+    if (nextTab === activeTab) return;
+    if (hasUnsavedInCurrentTab) {
+      setPendingTab(nextTab);
+      return;
+    }
+    setActiveTab(nextTab);
+  };
+
+  const confirmDiscardAndSwitch = () => {
+    if (!pendingTab) return;
+    if (activeTab === "profile") {
+      setDisplayName(savedDisplayName);
+      setUserLocation(savedLocation);
+      setNewPassword("");
+    } else if (activeTab === "ai") {
+      setSettings((prev) => ({
+        ...prev,
+        tone: savedAiPrefs.tone,
+        length: savedAiPrefs.length,
+        follow_up_suggestions: savedAiPrefs.follow_up_suggestions,
+        web_search_enabled: savedAiPrefs.web_search_enabled,
+        custom_instructions: savedAiPrefs.custom_instructions,
+      }));
+    }
+    setActiveTab(pendingTab);
+    setPendingTab(null);
+  };
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isProfileDirty || isPasswordInvalid) return;
     setIsBusy(true);
     try {
-      const payload: { display_name: string | null; timezone: string | null; password?: string } = {
-        display_name: displayName.trim() || null,
-        timezone: userTimezone.trim() || null,
+      const cleanName = displayName.trim();
+      const cleanLoc = userLocation.trim();
+      const payload: { display_name: string | null; password?: string } = {
+        display_name: cleanName || null,
       };
       if (newPassword) {
-        if (newPassword.length < 8 || newPassword.length > 72) {
-          showErrorToast("Password must be between 8 and 72 characters");
-          setIsBusy(false);
-          return;
-        }
         payload.password = newPassword;
       }
+
       const updated = await fetchApi<UserProfile>("/api/v1/auth/me", {
         method: "PATCH",
         body: JSON.stringify(payload),
       });
-      await settingsClient.update({ default_location: userLocation.trim() });
-      try {
-        if (userLocation.trim()) {
-          localStorage.setItem("lystra_user_location", userLocation.trim());
-        } else {
-          localStorage.removeItem("lystra_user_location");
-        }
-      } catch {
-        // ignore storage errors in restricted contexts
-      }
-      if (updated?.id) {
-        login(updated);
-        setDisplayName(updated.display_name || "");
-        setUserTimezone(updated.timezone || "");
-      }
+      await settingsClient.update({
+        default_location: cleanLoc,
+      });
+
+      const resolvedName = updated?.display_name || updated?.username || cleanName;
+      login({
+        ...(updated?.id ? updated : (user || { id: "", email: "", username: "" })),
+        display_name: updated?.display_name ?? (cleanName || null),
+        default_location: cleanLoc,
+      });
+
+      setDisplayName(resolvedName);
+      setSavedDisplayName(resolvedName);
+      setUserLocation(cleanLoc);
+      setSavedLocation(cleanLoc);
       setNewPassword("");
+      setShowPassword(false);
       showToast("Profile updated", "success");
-    } catch (err: unknown) {
-      showErrorToast(getErrorMessage(err, "Failed to update profile"));
+    } catch {
+      showErrorToast("Failed to save — try again");
     } finally {
       setIsBusy(false);
     }
   };
 
-  useEffect(() => {
+  const handleSaveAiPreferences = async () => {
+    if (!isAiDirty) return;
+    setIsBusy(true);
     try {
-      const savedDensity = localStorage.getItem("lystra_density");
-      if (savedDensity === "compact" || savedDensity === "comfortable") setDensity(savedDensity);
-    } catch {
-      // Keep the accessible default when storage is unavailable.
-    }
-  }, []);
-
-  useEffect(() => {
-    setDisplayName(user?.display_name || "");
-    setUserTimezone(user?.timezone || "");
-  }, [user?.display_name, user?.timezone]);
-
-  useEffect(() => {
-    let active = true;
-    ApiClient.get<UserProfile>("/api/v1/auth/me")
-      .then((profile) => {
-        if (!active) return;
-        login(profile);
-        setDisplayName(profile.display_name || "");
-        setUserTimezone(profile.timezone || "");
-      })
-      .catch((error: unknown) => console.warn("Failed to load account profile:", error instanceof Error ? error.message : error));
-    return () => { active = false; };
-  }, [login]);
-
-  useEffect(() => {
-    try {
-      document.documentElement.dataset.density = density;
-    } catch {
-      // ignore DOM access errors in restricted contexts
-    }
-  }, [density]);
-
-  const handleDensityChange = (nextDensity: "comfortable" | "compact") => {
-    setDensity(nextDensity);
-    try {
-      localStorage.setItem("lystra_density", nextDensity);
-    } catch {
-      // ignore storage errors in restricted contexts
-    }
-    showToast(`Display density set to ${nextDensity}`, "success");
-  };
-
-  useEffect(() => () => {
-    if (tempDebounceRef.current) clearTimeout(tempDebounceRef.current);
-  }, []);
-
-  useEffect(() => {
-    settingsClient
-      .get()
-      .then((res) => {
-        if (res?.settings) {
-          setSettings({ ...DEFAULT_USER_SETTINGS, ...res.settings });
-          setUserLocation(res.settings.default_location || "");
-        }
-      })
-      .catch((error: unknown) => console.warn(error instanceof Error ? error.message : error));
-
-    modelsClient
-      .list()
-      .then((data: unknown) => {
-        let extracted: unknown = Array.isArray(data)
-          ? data
-          : (data as { models?: unknown } | null)?.models ?? [];
-        if (!Array.isArray(extracted)) extracted = [];
-        setModels(extracted as ModelOption[]);
-      })
-      .catch((err: unknown) => {
-        console.warn("Failed to load models:", err instanceof Error ? err.message : err);
-        setModels([{ id: "qwen3:4b", name: "qwen3:4b" }]);
+      const cleanCustom = settings.custom_instructions.trim().slice(0, 500);
+      const res = await settingsClient.update({
+        tone: settings.tone,
+        length: settings.length,
+        follow_up_suggestions: settings.follow_up_suggestions,
+        web_search_enabled: settings.web_search_enabled,
+        custom_instructions: cleanCustom,
       });
-  }, []);
-
-  const updateSetting = async <K extends keyof UserSettingsData>(key: K, value: UserSettingsData[K]) => {
-    const previous = settings[key];
-    setSettings((prev) => ({ ...prev, [key]: value }));
-
-    try {
-      await settingsClient.update({ [key]: value });
-      showToast("Setting saved", "success");
-    } catch (error) {
-      console.warn(error instanceof Error ? error.message : error);
-      setSettings((prev) => ({ ...prev, [key]: previous }));
-      showErrorToast("Failed to save setting");
+      const merged = res?.settings
+        ? { ...DEFAULT_USER_SETTINGS, ...res.settings }
+        : { ...settings, custom_instructions: cleanCustom };
+      setSettings(merged);
+      setSavedAiPrefs({
+        tone: merged.tone,
+        length: merged.length,
+        follow_up_suggestions: merged.follow_up_suggestions,
+        web_search_enabled: merged.web_search_enabled,
+        custom_instructions: merged.custom_instructions || "",
+      });
+      showToast("Preferences saved", "success");
+    } catch {
+      showErrorToast("Failed to save — try again");
+    } finally {
+      setIsBusy(false);
     }
   };
 
-  const handleTemperatureChange = (value: number) => {
-    setSettings((prev) => ({ ...prev, temperature: value }));
-    if (tempDebounceRef.current) clearTimeout(tempDebounceRef.current);
-    tempDebounceRef.current = setTimeout(async () => {
-      try {
-        await settingsClient.update({ temperature: value });
-        showToast("Temperature saved", "success");
-      } catch (error) {
-        console.warn(error instanceof Error ? error.message : error);
-        showErrorToast("Failed to save temperature");
+  const handleResetAiPreferences = async () => {
+    setIsBusy(true);
+    try {
+      const res = await settingsClient.clearPreferences();
+      const merged: UserSettingsData = res?.settings
+        ? { ...DEFAULT_USER_SETTINGS, ...res.settings }
+        : {
+            ...settings,
+            tone: "balanced",
+            length: "standard",
+            follow_up_suggestions: true,
+            web_search_enabled: true,
+            custom_instructions: "",
+          };
+      setSettings(merged);
+      setSavedAiPrefs({
+        tone: "balanced",
+        length: "standard",
+        follow_up_suggestions: true,
+        web_search_enabled: true,
+        custom_instructions: "",
+      });
+      showToast("Preferences reset to defaults", "success");
+    } catch {
+      showErrorToast("Failed to save — try again");
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleToggleAutoLearn = async () => {
+    const previous = settings.memory_auto_learn;
+    const next = !previous;
+    setSettings((prev) => ({ ...prev, memory_auto_learn: next }));
+    try {
+      const res = await settingsClient.update({ memory_auto_learn: next });
+      if (res?.settings) {
+        setSettings((prev) => ({ ...prev, ...res.settings }));
       }
-    }, 400);
+      showToast(next ? "Auto-learn memories enabled" : "Auto-learn memories paused", "success");
+    } catch {
+      setSettings((prev) => ({ ...prev, memory_auto_learn: previous }));
+      showErrorToast("Failed to save — try again");
+    }
   };
 
   const handleExportData = async () => {
@@ -240,401 +323,121 @@ export default function SettingsPage() {
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
       showToast("Data export downloaded", "success");
-    } catch (err: unknown) {
-      showErrorToast(getErrorMessage(err, "Failed to export data"));
+    } catch {
+      showErrorToast("Failed to export data — try again");
     } finally {
       setIsBusy(false);
     }
   };
 
-  const handleSaveCustomInstructions = async () => {
+  const handleConfirmDangerAction = async () => {
+    if (!dangerModal) return;
     setIsBusy(true);
     try {
-      const res = await settingsClient.update({
-        expertise_level: settings.expertise_level,
-        preferred_length: settings.preferred_length,
-        tone: settings.tone,
-        custom_instructions: settings.custom_instructions,
-      });
-      if (res?.settings) setSettings({ ...DEFAULT_USER_SETTINGS, ...res.settings });
-      showToast("Custom instructions saved", "success");
-    } catch (err: unknown) {
-      showErrorToast(getErrorMessage(err, "Failed to save custom instructions"));
+      if (dangerModal === "clear_chats") {
+        await settingsClient.deleteChatHistory();
+        clearChat();
+        window.dispatchEvent(new Event("lystra-refresh-conversations"));
+        showToast("All chats cleared", "success");
+      } else if (dangerModal === "reset_brain") {
+        await settingsClient.resetMemories();
+        setMemoryCount(0);
+        showToast("All memories cleared", "success");
+      } else if (dangerModal === "delete_account") {
+        if (deleteConfirmText.trim() !== "DELETE") {
+          setIsBusy(false);
+          return;
+        }
+        await settingsClient.deleteAccount();
+        clearChat();
+        await logout();
+        return;
+      }
+      setDangerModal(null);
+      setDeleteConfirmText("");
+    } catch {
+      showErrorToast("Action failed — try again");
     } finally {
       setIsBusy(false);
     }
   };
 
-  const handleClearPreferences = async () => {
-    setIsBusy(true);
-    try {
-      await settingsClient.clearPreferences();
-      setSettings(DEFAULT_USER_SETTINGS);
-      showToast("Saved preferences cleared", "success");
-    } catch (err: unknown) {
-      showErrorToast(getErrorMessage(err, "Failed to clear preferences"));
-    } finally {
-      setIsBusy(false);
-    }
-  };
-
-  const handleDeleteChatHistory = async () => {
-    if (!confirm("Permanently delete all your chat history? This cannot be undone.")) return;
-    setIsBusy(true);
-    try {
-      await settingsClient.deleteChatHistory();
-      clearChat();
-      window.dispatchEvent(new Event("lystra-refresh-conversations"));
-      showToast("Chat history deleted", "success");
-    } catch (err: unknown) {
-      showErrorToast(getErrorMessage(err, "Failed to delete chat history"));
-    } finally {
-      setIsBusy(false);
-    }
-  };
-
-  const handleDeleteAccount = async () => {
-    const confirmation = window.prompt('This permanently deactivates your account and queues your data for deletion. Type DELETE to continue.');
-    if (confirmation !== "DELETE") return;
-    setIsBusy(true);
-    try {
-      await settingsClient.deleteAccount();
-      clearChat();
-      await logout();
-    } catch (err: unknown) {
-      showErrorToast(getErrorMessage(err, "Failed to delete account"));
-    } finally {
-      setIsBusy(false);
-    }
-  };
-
-  const tabs = [
-    {
-      section: "Account",
-      items: [
-        { id: "profile", label: "Profile", icon: User },
-        { id: "api", label: "Security Keys", icon: Key },
-      ],
-    },
-    {
-      section: "Preferences",
-      items: [
-        { id: "ai", label: "AI & Custom Instructions", icon: Cpu },
-        { id: "appearance", label: "Appearance", icon: Palette },
-      ],
-    },
-    {
-      section: "Privacy & Data",
-      items: [
-        { id: "memory", label: "Privacy & Data Controls", icon: Database },
-        { id: "tools", label: "Plugins Tools", icon: Wrench },
-      ],
-    },
+  const tabs: { id: SettingsTab; label: string; icon: typeof User }[] = [
+    { id: "profile", label: "General & Profile", icon: User },
+    { id: "ai", label: "AI Preferences", icon: SlidersHorizontal },
+    { id: "privacy", label: "Privacy & Data", icon: Database },
   ];
 
   return (
     <div className="flex-1 overflow-y-auto custom-scrollbar flex bg-[var(--bg-base)]">
       {/* Settings Sidebar */}
-      <div className="w-64 border-r border-[var(--border-subtle)] p-6 hidden md:block bg-[var(--bg-elevated)]">
-        <h2 className="text-xl font-bold text-[var(--text-primary)] mb-6">Settings</h2>
-        <nav className="space-y-6">
-          {tabs.map((group, idx) => (
-            <div key={idx} className="space-y-2">
-              <div className="px-3 text-xs font-bold text-[var(--text-tertiary)] uppercase tracking-wider">{group.section}</div>
-              <div className="space-y-1">
-                {group.items.map((tab) => (
-                  <button
-                    key={tab.id}
-                    onClick={() => setActiveTab(tab.id)}
-                    className={clsx(
-                      "w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors",
-                      activeTab === tab.id
-                        ? "bg-[var(--accent-primary)]/10 text-[var(--accent-primary)]"
-                        : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
-                    )}
-                  >
-                    <tab.icon className="w-4 h-4" />
-                    {tab.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-          ))}
-        </nav>
-      </div>
-
-      {/* Settings Content */}
-      <div className="flex-1 p-6 md:p-10 max-w-3xl">
-        {/* Mobile Nav */}
-        <div className="md:hidden mb-8 overflow-x-auto hide-scrollbar flex gap-2">
-          {tabs.flatMap((g) => g.items).map((tab) => (
+      <div className="w-64 border-r border-[var(--border-subtle)] p-6 hidden md:flex md:flex-col bg-[var(--bg-elevated)]">
+        <Link
+          href="/chat"
+          className="inline-flex items-center gap-2 text-xs font-medium text-[var(--text-secondary)] hover:text-white mb-5 transition-colors"
+        >
+          <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
+          Back to LYSTRA
+        </Link>
+        <h2 className="text-xl font-bold text-[var(--text-primary)] mb-5">Settings</h2>
+        <nav className="space-y-1.5">
+          {tabs.map((tab) => (
             <button
               key={tab.id}
-              onClick={() => setActiveTab(tab.id)}
+              type="button"
+              onClick={() => handleTabClick(tab.id)}
               className={clsx(
-                "flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium whitespace-nowrap transition-colors border",
+                "w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors",
                 activeTab === tab.id
-                  ? "bg-primary/20 text-primary border-primary/30"
-                  : "bg-black/30 text-text-secondary border-white/5"
+                  ? "bg-[var(--accent-primary)]/10 text-[var(--accent-primary)]"
+                  : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
               )}
             >
               <tab.icon className="w-4 h-4" />
               {tab.label}
             </button>
           ))}
+        </nav>
+      </div>
+
+      {/* Settings Content */}
+      <div className="flex-1 p-6 md:p-10 max-w-3xl">
+        {/* Mobile Back + Nav */}
+        <div className="md:hidden mb-6 space-y-4">
+          <Link
+            href="/chat"
+            className="inline-flex items-center gap-2 text-xs font-medium text-text-secondary hover:text-white transition-colors"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
+            Back to LYSTRA
+          </Link>
+          <div className="overflow-x-auto hide-scrollbar flex gap-2">
+            {tabs.map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => handleTabClick(tab.id)}
+                className={clsx(
+                  "flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium whitespace-nowrap transition-colors border",
+                  activeTab === tab.id
+                    ? "bg-primary/20 text-primary border-primary/30"
+                    : "bg-black/30 text-text-secondary border-white/5"
+                )}
+              >
+                <tab.icon className="w-4 h-4" />
+                {tab.label}
+              </button>
+            ))}
+          </div>
         </div>
-
-        {activeTab === "ai" && (
-          <div className="space-y-8 animate-fadeIn">
-            <div>
-              <h3 className="text-2xl font-bold text-white mb-2">AI &amp; Custom Instructions</h3>
-              <p className="text-text-muted text-sm">
-                Personalize LYSTRA&apos;s executive communication style, expertise level, and custom rules.
-              </p>
-            </div>
-
-            {/* Custom Instructions Card */}
-            <div className="glass-card p-6 space-y-5">
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                <div className="space-y-2">
-                  <label htmlFor="settings-expertise" className="text-sm font-medium text-white">
-                    Role / Expertise
-                  </label>
-                  <select
-                    id="settings-expertise"
-                    value={settings.expertise_level}
-                    onChange={(e) => updateSetting("expertise_level", e.target.value)}
-                    className="w-full bg-black/40 border border-white/10 rounded-lg px-3 py-2.5 text-sm text-white focus:outline-none focus:border-primary/50"
-                  >
-                    <option value="general">General Professional</option>
-                    <option value="beginner">Beginner</option>
-                    <option value="software_engineer">Software Engineer</option>
-                    <option value="business_executive">Business Executive</option>
-                    <option value="data_analyst">Data Analyst</option>
-                    <option value="researcher">Researcher / Student</option>
-                  </select>
-                </div>
-
-                <div className="space-y-2">
-                  <label htmlFor="settings-length" className="text-sm font-medium text-white">
-                    Preferred Length
-                  </label>
-                  <select
-                    id="settings-length"
-                    value={settings.preferred_length}
-                    onChange={(e) => updateSetting("preferred_length", e.target.value)}
-                    className="w-full bg-black/40 border border-white/10 rounded-lg px-3 py-2.5 text-sm text-white focus:outline-none focus:border-primary/50"
-                  >
-                    <option value="concise">Concise / TL;DR</option>
-                    <option value="balanced">Balanced</option>
-                    <option value="detailed">Detailed</option>
-                  </select>
-                </div>
-
-                <div className="space-y-2">
-                  <label htmlFor="settings-tone" className="text-sm font-medium text-white">
-                    Tone
-                  </label>
-                  <select
-                    id="settings-tone"
-                    value={settings.tone}
-                    onChange={(e) => updateSetting("tone", e.target.value)}
-                    className="w-full bg-black/40 border border-white/10 rounded-lg px-3 py-2.5 text-sm text-white focus:outline-none focus:border-primary/50"
-                  >
-                    <option value="executive">Executive &amp; Polished</option>
-                    <option value="formal">Formal</option>
-                    <option value="direct">Direct &amp; Crisp</option>
-                    <option value="analytical">Analytical</option>
-                  </select>
-                </div>
-              </div>
-
-              <div className="space-y-2">
-                <label htmlFor="settings-custom-instructions" className="text-sm font-medium text-white">
-                  Custom Instructions
-                </label>
-                <textarea
-                  id="settings-custom-instructions"
-                  rows={4}
-                  maxLength={2000}
-                  value={settings.custom_instructions}
-                  onChange={(e) => setSettings({ ...settings, custom_instructions: e.target.value })}
-                  placeholder='e.g. "Always provide Python examples. Focus on ROI and strategic impact."'
-                  className="w-full bg-black/40 border border-white/10 rounded-lg px-4 py-2.5 text-sm text-white placeholder:text-text-muted/50 focus:outline-none focus:border-primary/50 resize-none"
-                />
-              </div>
-
-              <div className="flex items-center justify-between pt-2">
-                <button
-                  type="button"
-                  onClick={handleClearPreferences}
-                  disabled={isBusy}
-                  className="flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium text-error hover:bg-error/10 border border-error/20 transition-colors disabled:opacity-50"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  Clear Preferences
-                </button>
-                <button
-                  type="button"
-                  onClick={handleSaveCustomInstructions}
-                  disabled={isBusy}
-                  className="flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-medium bg-primary hover:bg-primary/90 text-white transition-colors disabled:opacity-50"
-                >
-                  <Save className="w-3.5 h-3.5" />
-                  Save Custom Instructions
-                </button>
-              </div>
-            </div>
-
-            {/* Model & Generation Parameters */}
-            <div className="glass-card p-6 space-y-6">
-              <div className="space-y-2">
-                <label className="text-sm font-medium text-white">Default Model</label>
-                <select
-                  value={settings.default_model}
-                  onChange={(e) => updateSetting("default_model", e.target.value)}
-                  className="w-full bg-black/40 border border-white/10 rounded-lg px-4 py-2.5 text-sm text-white focus:outline-none focus:border-primary/50"
-                >
-                  {!Array.isArray(models) || models.length === 0 ? (
-                    <option value="">Loading models...</option>
-                  ) : (
-                    models.map((m) => (
-                      <option key={m.id || m.name} value={m.id || m.name}>
-                        {m.name || m.id}
-                      </option>
-                    ))
-                  )}
-                </select>
-              </div>
-
-              <div className="space-y-4">
-                <div className="flex justify-between items-center">
-                  <label className="text-sm font-medium text-white">Temperature (Creativity)</label>
-                  <span className="text-sm text-primary font-mono bg-primary/10 px-2 py-0.5 rounded">{settings.temperature}</span>
-                </div>
-                <input
-                  type="range"
-                  min="0"
-                  max="2"
-                  step="0.1"
-                  aria-label="Temperature (Creativity)"
-                  value={settings.temperature}
-                  onChange={(e) => handleTemperatureChange(parseFloat(e.target.value))}
-                  className="w-full accent-primary"
-                />
-                <div className="flex justify-between text-xs text-text-muted">
-                  <span>Precise</span>
-                  <span>Creative</span>
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {activeTab === "memory" && (
-          <div className="space-y-6 animate-fadeIn">
-            <div>
-              <h3 className="text-2xl font-bold text-white mb-2">Privacy &amp; Data Controls</h3>
-              <p className="text-text-muted text-sm">
-                Manage your stored personalization preferences and conversation history in accordance with GDPR and India&apos;s DPDP Act.
-              </p>
-            </div>
-
-            <div className="glass-card p-6 space-y-5">
-              <div className="flex items-start gap-3 p-4 rounded-xl bg-primary/5 border border-primary/20">
-                <ShieldCheck className="w-5 h-5 text-primary shrink-0 mt-0.5" />
-                <div className="text-xs text-text-secondary leading-relaxed">
-                  <strong className="text-white block mb-1">Consent Disclosure</strong>
-                  Your profile preferences and custom instructions are stored solely to personalize your AI responses.
-                  Read our full{" "}
-                  <Link href="/privacy" className="text-primary underline underline-offset-2">
-                    Privacy Policy
-                  </Link>{" "}
-                  and{" "}
-                  <Link href="/terms" className="text-primary underline underline-offset-2">
-                    Terms of Use
-                  </Link>
-                  .
-                </div>
-              </div>
-
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-2 border-t border-white/10">
-                <div>
-                  <h4 className="text-sm font-semibold text-white">Export My Data</h4>
-                  <p className="text-xs text-text-muted">
-                    Download a JSON archive of your profile, conversations, memories, and preferences.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={handleExportData}
-                  disabled={isBusy}
-                  className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-xs font-medium bg-white/5 hover:bg-primary/15 text-text-primary hover:text-primary border border-white/10 hover:border-primary/30 transition-colors shrink-0 disabled:opacity-50"
-                >
-                  <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                  Export JSON
-                </button>
-              </div>
-
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-4 border-t border-white/10">
-                <div>
-                  <h4 className="text-sm font-semibold text-white">Clear Preferences</h4>
-                  <p className="text-xs text-text-muted">
-                    Remove your saved role, length, tone, and custom instructions.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={handleClearPreferences}
-                  disabled={isBusy}
-                  className="px-4 py-2 rounded-lg text-xs font-medium bg-white/5 hover:bg-error/15 text-text-primary hover:text-error border border-white/10 hover:border-error/30 transition-colors shrink-0 disabled:opacity-50"
-                >
-                  Clear Preferences
-                </button>
-              </div>
-
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-4 border-t border-error/20">
-                <div>
-                  <h4 className="text-sm font-semibold text-error">Delete Account</h4>
-                  <p className="text-xs text-text-muted">
-                    Deactivate your account, revoke the current session, and queue stored data for deletion.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={handleDeleteAccount}
-                  disabled={isBusy}
-                  className="px-4 py-2 rounded-lg text-xs font-medium bg-error/15 hover:bg-error text-error hover:text-white border border-error/30 transition-colors shrink-0 disabled:opacity-50"
-                >
-                  Delete Account
-                </button>
-              </div>
-
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-4 border-t border-white/10">
-                <div>
-                  <h4 className="text-sm font-semibold text-white">Delete Chat History</h4>
-                  <p className="text-xs text-text-muted">
-                    Permanently erase all saved conversations and messages from the database.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={handleDeleteChatHistory}
-                  disabled={isBusy}
-                  className="px-4 py-2 rounded-lg text-xs font-medium bg-error/15 hover:bg-error text-error hover:text-white border border-error/30 transition-colors shrink-0 disabled:opacity-50"
-                >
-                  Delete Chat History
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
 
         {activeTab === "profile" && (
           <div className="space-y-6 animate-fadeIn">
             <div>
-              <h3 className="text-2xl font-bold text-white mb-2">Profile</h3>
-              <p className="text-text-muted text-sm">Manage your account identity and password.</p>
+              <h3 className="text-2xl font-bold text-white mb-2">General &amp; Profile</h3>
+              <p className="text-text-muted text-sm">
+                Manage your display name, default city, and password. Timezone and local clock are handled automatically.
+              </p>
             </div>
             <form onSubmit={handleSaveProfile} className="glass-card p-6 space-y-5">
               <div className="space-y-2">
@@ -647,181 +450,537 @@ export default function SettingsPage() {
                   className="w-full bg-black/30 border border-white/10 rounded-lg px-4 py-2.5 text-sm text-text-muted cursor-not-allowed"
                 />
               </div>
-              <div className="space-y-2">
-                <label htmlFor="profile-display-name" className="text-sm font-medium text-white">Display Name</label>
-                <input
-                  id="profile-display-name"
-                  type="text"
-                  value={displayName}
-                  onChange={(e) => setDisplayName(e.target.value)}
-                  placeholder="Your name"
-                  className="w-full bg-black/40 border border-white/10 rounded-lg px-4 py-2.5 text-sm text-white focus:outline-none focus:border-primary/50"
-                />
-              </div>
+
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div className="space-y-2">
-                  <label htmlFor="profile-location" className="text-sm font-medium text-white">City / Location (optional)</label>
+                  <label htmlFor="profile-display-name" className="text-sm font-medium text-white">Display Name</label>
+                  <input
+                    id="profile-display-name"
+                    type="text"
+                    value={displayName}
+                    onChange={(e) => setDisplayName(e.target.value)}
+                    placeholder="Your name"
+                    className="w-full bg-black/40 border border-white/10 rounded-lg px-4 py-2.5 text-sm text-white focus:outline-none focus:border-primary/50"
+                  />
+                </div>
+                <div className="space-y-2">
+                  <label htmlFor="profile-location" className="text-sm font-medium text-white">Default City / Location (optional)</label>
                   <input
                     id="profile-location"
                     type="text"
                     maxLength={120}
                     value={userLocation}
                     onChange={(e) => setUserLocation(e.target.value)}
-                    placeholder="e.g., Austin, TX"
-                    className="w-full bg-black/40 border border-white/10 rounded-lg px-4 py-2.5 text-sm text-white focus:outline-none focus:border-primary/50"
-                  />
-                </div>
-                <div className="space-y-2">
-                  <label htmlFor="profile-timezone" className="text-sm font-medium text-white">Timezone (IANA, optional)</label>
-                  <input
-                    id="profile-timezone"
-                    type="text"
-                    maxLength={64}
-                    value={userTimezone}
-                    onChange={(e) => setUserTimezone(e.target.value)}
-                    placeholder="e.g., UTC or America/New_York"
+                    placeholder="e.g., Bengaluru"
                     className="w-full bg-black/40 border border-white/10 rounded-lg px-4 py-2.5 text-sm text-white focus:outline-none focus:border-primary/50"
                   />
                 </div>
               </div>
+
+              {/* Change Password + Show/Hide Eye Toggle + Validation */}
               <div className="space-y-2">
-                <label htmlFor="profile-new-password" className="text-sm font-medium text-white">New Password (optional)</label>
-                <input
-                  id="profile-new-password"
-                  type="password"
-                  minLength={8}
-                  maxLength={72}
-                  value={newPassword}
-                  onChange={(e) => setNewPassword(e.target.value)}
-                  placeholder="Leave blank to keep current password"
-                  className="w-full bg-black/40 border border-white/10 rounded-lg px-4 py-2.5 text-sm text-white focus:outline-none focus:border-primary/50"
-                />
+                <label htmlFor="profile-new-password" className="text-sm font-medium text-white">Change Password (optional)</label>
+                <div className="relative">
+                  <input
+                    id="profile-new-password"
+                    type={showPassword ? "text" : "password"}
+                    maxLength={72}
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    placeholder="Minimum 8 characters (leave blank to keep current)"
+                    className={clsx(
+                      "w-full bg-black/40 border rounded-lg px-4 py-2.5 pr-11 text-sm text-white focus:outline-none",
+                      isPasswordInvalid
+                        ? "border-error/60 focus:border-error"
+                        : "border-white/10 focus:border-primary/50"
+                    )}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    aria-label={showPassword ? "Hide password" : "Show password"}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-text-muted hover:text-white transition-colors"
+                  >
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+                {isPasswordInvalid && (
+                  <p className="text-xs text-error">Password must be between 8 and 72 characters.</p>
+                )}
               </div>
-              <div className="flex justify-end pt-2">
+
+              <div className="flex items-center justify-between pt-2 border-t border-white/10">
+                <button
+                  type="button"
+                  onClick={() => void logout()}
+                  className="inline-flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium text-text-secondary hover:text-error hover:bg-error/10 border border-white/10 hover:border-error/30 transition-colors"
+                >
+                  <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+                  Sign Out
+                </button>
                 <button
                   type="submit"
-                  disabled={isBusy}
-                  className="flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-medium bg-primary hover:bg-primary/90 text-white transition-colors disabled:opacity-50"
+                  disabled={!isProfileDirty || isPasswordInvalid || isBusy}
+                  className="flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-medium bg-primary hover:bg-primary/90 text-white transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
                 >
                   <Save className="w-3.5 h-3.5" aria-hidden="true" />
-                  Save Profile
+                  Save Changes
                 </button>
               </div>
             </form>
           </div>
         )}
 
-        {activeTab === "api" && (
+        {activeTab === "ai" && (
           <div className="space-y-6 animate-fadeIn">
             <div>
-              <h3 className="text-2xl font-bold text-white mb-2">Security &amp; Session</h3>
-              <p className="text-text-muted text-sm">Authentication uses HTTP-only cookies with automatic token rotation and revocation on sign-out.</p>
+              <h3 className="text-2xl font-bold text-white mb-2">AI Preferences</h3>
+              <p className="text-text-muted text-sm">
+                Control LYSTRA&apos;s tone, length, follow-up suggestions, live web browsing, and custom rules.
+              </p>
             </div>
-            <div className="glass-card p-6 space-y-5">
-              <div className="flex items-center justify-between gap-4">
-                <div>
-                  <h4 className="text-sm font-semibold text-white">Active Session</h4>
-                  <p className="text-xs text-text-muted">{user ? `Signed in as ${user.email}` : "Not signed in"}</p>
+
+            <div className="glass-card p-6 space-y-6">
+              {/* Response Tone */}
+              <div className="space-y-2.5">
+                <label className="block text-sm font-medium text-white">Response Tone</label>
+                <div className="grid grid-cols-3 gap-2" role="group" aria-label="Response Tone">
+                  {TONE_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => setSettings((prev) => ({ ...prev, tone: opt.value }))}
+                      aria-pressed={settings.tone === opt.value}
+                      className={clsx(
+                        "px-3 py-2.5 rounded-lg text-xs font-medium border transition-colors",
+                        settings.tone === opt.value
+                          ? "bg-primary/20 text-primary border-primary/40"
+                          : "bg-black/40 text-text-secondary border-white/10 hover:bg-white/5 hover:text-white"
+                      )}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
                 </div>
-                <span className="px-2.5 py-1 rounded-full text-xs font-medium bg-success/10 text-success border border-success/20">
-                  HTTP-only JWT
-                </span>
               </div>
-              <div className="flex items-center justify-between gap-4 pt-4 border-t border-white/10">
+
+              {/* Response Length */}
+              <div className="space-y-2.5">
+                <label className="block text-sm font-medium text-white">Response Length</label>
+                <div className="grid grid-cols-3 gap-2" role="group" aria-label="Response Length">
+                  {LENGTH_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => setSettings((prev) => ({ ...prev, length: opt.value }))}
+                      aria-pressed={settings.length === opt.value}
+                      className={clsx(
+                        "px-3 py-2.5 rounded-lg text-xs font-medium border transition-colors",
+                        settings.length === opt.value
+                          ? "bg-primary/20 text-primary border-primary/40"
+                          : "bg-black/40 text-text-secondary border-white/10 hover:bg-white/5 hover:text-white"
+                      )}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Follow-Up Suggestions Toggle */}
+              <div className="flex items-center justify-between gap-4 pt-2 border-t border-white/10">
                 <div>
-                  <h4 className="text-sm font-semibold text-white">Sign Out</h4>
-                  <p className="text-xs text-text-muted">Revokes your current access and refresh tokens on the server.</p>
+                  <h4 className="text-sm font-medium text-white">Follow-Up Suggestions</h4>
+                  <p className="text-xs text-text-muted">
+                    Controls whether LYSTRA adds a follow-up question at the end of answers.
+                  </p>
                 </div>
                 <button
                   type="button"
-                  onClick={() => void logout()}
-                  className="px-4 py-2 rounded-lg text-xs font-medium bg-white/5 hover:bg-error/15 text-text-primary hover:text-error border border-white/10 hover:border-error/30 transition-colors"
+                  role="switch"
+                  aria-checked={settings.follow_up_suggestions}
+                  aria-label="Toggle follow-up suggestions"
+                  onClick={() =>
+                    setSettings((prev) => ({ ...prev, follow_up_suggestions: !prev.follow_up_suggestions }))
+                  }
+                  className={clsx(
+                    "relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border transition-colors",
+                    settings.follow_up_suggestions
+                      ? "bg-primary border-primary/50"
+                      : "bg-white/10 border-white/20"
+                  )}
                 >
-                  Sign Out
+                  <span
+                    className={clsx(
+                      "pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition",
+                      settings.follow_up_suggestions ? "translate-x-5" : "translate-x-0.5"
+                    )}
+                  />
+                </button>
+              </div>
+
+              {/* Live Web & Visuals Toggle (Auto / Off) */}
+              <div className="flex items-center justify-between gap-4 pt-2 border-t border-white/10">
+                <div>
+                  <h4 className="text-sm font-medium text-white">Live Web &amp; Visuals</h4>
+                  <p className="text-xs text-text-muted">
+                    Auto uses the smart router for live web search and image carousels; Off skips web calls for fast replies.
+                  </p>
+                </div>
+                <div className="inline-flex rounded-lg border border-white/10 bg-black/40 p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setSettings((prev) => ({ ...prev, web_search_enabled: true }))}
+                    className={clsx(
+                      "px-3 py-1 rounded-md text-xs font-medium transition-colors",
+                      settings.web_search_enabled
+                        ? "bg-primary text-white"
+                        : "text-text-secondary hover:text-white"
+                    )}
+                  >
+                    Auto
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSettings((prev) => ({ ...prev, web_search_enabled: false }))}
+                    className={clsx(
+                      "px-3 py-1 rounded-md text-xs font-medium transition-colors",
+                      !settings.web_search_enabled
+                        ? "bg-white/15 text-white"
+                        : "text-text-secondary hover:text-white"
+                    )}
+                  >
+                    Off
+                  </button>
+                </div>
+              </div>
+
+              {/* Custom Instructions */}
+              <div className="space-y-2 pt-2 border-t border-white/10">
+                <div className="flex items-center justify-between">
+                  <label htmlFor="settings-custom-instructions" className="text-sm font-medium text-white">
+                    Custom Instructions
+                  </label>
+                  <span className="text-xs text-text-muted font-mono">
+                    {settings.custom_instructions.length} / 500
+                  </span>
+                </div>
+                <textarea
+                  id="settings-custom-instructions"
+                  rows={4}
+                  maxLength={500}
+                  value={settings.custom_instructions}
+                  onChange={(e) =>
+                    setSettings((prev) => ({ ...prev, custom_instructions: e.target.value.slice(0, 500) }))
+                  }
+                  placeholder='e.g. "Always answer in concise bullet points. Include runnable code snippets when explaining APIs."'
+                  className="w-full bg-black/40 border border-white/10 rounded-lg px-4 py-2.5 text-sm text-white placeholder:text-text-muted/50 focus:outline-none focus:border-primary/50 resize-none"
+                />
+              </div>
+
+              <div className="flex items-center justify-between pt-2 border-t border-white/10">
+                <button
+                  type="button"
+                  onClick={handleResetAiPreferences}
+                  disabled={isBusy}
+                  className="flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium text-text-secondary hover:text-error hover:bg-error/10 border border-white/10 hover:border-error/25 transition-colors disabled:opacity-50"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                  Reset
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSaveAiPreferences}
+                  disabled={!isAiDirty || isBusy}
+                  className="flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-medium bg-primary hover:bg-primary/90 text-white transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  <Save className="w-3.5 h-3.5" aria-hidden="true" />
+                  Save
                 </button>
               </div>
             </div>
           </div>
         )}
 
-        {activeTab === "appearance" && (
+        {activeTab === "privacy" && (
           <div className="space-y-6 animate-fadeIn">
             <div>
-              <h3 className="text-2xl font-bold text-white mb-2">Appearance</h3>
-              <p className="text-text-muted text-sm">Customize reading density for the LYSTRA workspace.</p>
+              <h3 className="text-2xl font-bold text-white mb-2">Privacy &amp; Data</h3>
+              <p className="text-text-muted text-sm">
+                Control memory auto-learning, manage LYSTRA Brain, export your archive, or reset stored data.
+              </p>
             </div>
-            <div className="glass-card p-6 space-y-5">
-              <div className="flex items-center justify-between gap-4">
-                <div>
-                  <h4 className="text-sm font-semibold text-white">Theme</h4>
-                  <p className="text-xs text-text-muted">High-contrast dark theme is active by default.</p>
-                </div>
-                <span className="px-3 py-1 rounded-lg text-xs font-medium bg-primary/10 text-primary border border-primary/20">Dark</span>
-              </div>
-              <div className="space-y-2 pt-4 border-t border-white/10">
-                <h4 className="text-sm font-semibold text-white">Message Density</h4>
-                <div className="flex gap-2">
-                  {(["comfortable", "compact"] as const).map((option) => (
-                    <button
-                      key={option}
-                      type="button"
-                      onClick={() => handleDensityChange(option)}
-                      className={clsx(
-                        "px-4 py-2 rounded-lg text-xs font-medium capitalize border transition-colors",
-                        density === option
-                          ? "bg-primary/20 text-primary border-primary/30"
-                          : "bg-black/30 text-text-secondary border-white/10 hover:bg-white/5"
-                      )}
-                    >
-                      {option}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
 
-        {activeTab === "tools" && (
-          <div className="space-y-6 animate-fadeIn">
-            <div>
-              <h3 className="text-2xl font-bold text-white mb-2">Plugins &amp; Tools</h3>
-              <p className="text-text-muted text-sm">Available backend tools and their effective permission levels for your account.</p>
+            <div className="glass-card p-6 space-y-5">
+              <div className="flex items-start gap-3 p-4 rounded-xl bg-primary/5 border border-primary/20">
+                <ShieldCheck className="w-5 h-5 text-primary shrink-0 mt-0.5" />
+                <div className="text-xs text-text-secondary leading-relaxed">
+                  <strong className="text-white block mb-1">Consent Disclosure</strong>
+                  Your preferences and memories are stored solely to personalize your AI responses. Read our{" "}
+                  <Link href="/privacy" className="text-primary underline underline-offset-2">
+                    Privacy Policy
+                  </Link>{" "}
+                  and{" "}
+                  <Link href="/terms" className="text-primary underline underline-offset-2">
+                    Terms of Use
+                  </Link>
+                  .
+                </div>
+              </div>
+
+              {/* Auto-Learn Memories Toggle */}
+              <div className="flex items-center justify-between gap-4 pt-2 border-t border-white/10">
+                <div>
+                  <h4 className="text-sm font-semibold text-white">Auto-Learn Memories</h4>
+                  <p className="text-xs text-text-muted">
+                    Pauses automatic memory saving into LYSTRA Brain without deleting existing memories.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={settings.memory_auto_learn}
+                  aria-label="Toggle auto-learn memories"
+                  onClick={() => void handleToggleAutoLearn()}
+                  className={clsx(
+                    "relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border transition-colors",
+                    settings.memory_auto_learn
+                      ? "bg-primary border-primary/50"
+                      : "bg-white/10 border-white/20"
+                  )}
+                >
+                  <span
+                    className={clsx(
+                      "pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition",
+                      settings.memory_auto_learn ? "translate-x-5" : "translate-x-0.5"
+                    )}
+                  />
+                </button>
+              </div>
+
+              {/* Memory Matrix Shortcut */}
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-4 border-t border-white/10">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <h4 className="text-sm font-semibold text-white">Memory Matrix</h4>
+                    {memoryCount !== null && (
+                      <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-primary/15 text-primary border border-primary/25">
+                        {memoryCount} {memoryCount === 1 ? "saved memory" : "saved memories"}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-text-muted mt-0.5">
+                    Review, edit, or delete individual facts stored in LYSTRA Brain.
+                  </p>
+                </div>
+                <Link
+                  href="/brain"
+                  className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-xs font-medium bg-primary/15 hover:bg-primary/25 text-primary border border-primary/30 transition-colors shrink-0"
+                >
+                  <Brain className="w-3.5 h-3.5" aria-hidden="true" />
+                  Open LYSTRA Brain →
+                </Link>
+              </div>
+
+              {/* Export Data */}
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-4 border-t border-white/10">
+                <div>
+                  <h4 className="text-sm font-semibold text-white">Export Data</h4>
+                  <p className="text-xs text-text-muted">
+                    One-click JSON export of your profile, chats, memories, and preferences.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleExportData}
+                  disabled={isBusy}
+                  className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-xs font-medium bg-white/5 hover:bg-primary/15 text-text-primary hover:text-primary border border-white/10 hover:border-primary/30 transition-colors shrink-0 disabled:opacity-50"
+                >
+                  <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                  Export JSON
+                </button>
+              </div>
             </div>
-            <div className="glass-card p-6 space-y-3">
-              {!toolsLoaded ? (
-                <p className="text-sm text-text-muted">Loading tools...</p>
-              ) : toolsList.length === 0 ? (
-                <p className="text-sm text-text-muted">No tools reported by the backend.</p>
-              ) : (
-                toolsList.map((tool) => {
-                  const perm = permissions[tool.name];
-                  return (
-                    <div key={tool.name} className="flex items-start justify-between gap-4 py-3 border-b border-white/5 last:border-b-0">
-                      <div className="min-w-0">
-                        <h4 className="text-sm font-semibold text-white font-mono">{tool.name}</h4>
-                        {tool.description && (
-                          <p className="text-xs text-text-muted mt-0.5">{tool.description}</p>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        {tool.risk_level && (
-                          <span className="px-2 py-0.5 rounded text-[11px] uppercase bg-white/5 text-text-secondary border border-white/10">
-                            {tool.risk_level}
-                          </span>
-                        )}
-                        <span className="px-2 py-0.5 rounded text-[11px] bg-primary/10 text-primary border border-primary/20">
-                          {perm?.requires_approval ? "Approval required" : perm?.is_allowed === false ? "Blocked" : "Default"}
-                        </span>
-                      </div>
-                    </div>
-                  );
-                })
-              )}
+
+            {/* Danger Zone */}
+            <div className="rounded-2xl border border-error/30 bg-error/5 p-6 space-y-5">
+              <div className="flex items-center gap-2 text-error">
+                <AlertTriangle className="w-4 h-4" aria-hidden="true" />
+                <h4 className="text-sm font-semibold uppercase tracking-wider">Danger Zone</h4>
+              </div>
+
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-2 border-t border-error/15">
+                <div>
+                  <h5 className="text-sm font-semibold text-white">Clear All Chats</h5>
+                  <p className="text-xs text-text-muted">
+                    Deletes all conversation history while keeping saved memories intact.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setDangerModal("clear_chats")}
+                  disabled={isBusy}
+                  className="px-4 py-2 rounded-lg text-xs font-medium bg-error/15 hover:bg-error text-error hover:text-white border border-error/30 transition-colors shrink-0 disabled:opacity-50"
+                >
+                  Clear All Chats
+                </button>
+              </div>
+
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-4 border-t border-error/15">
+                <div>
+                  <h5 className="text-sm font-semibold text-white">Clear All Memories</h5>
+                  <p className="text-xs text-text-muted">
+                    Wipes all LYSTRA Brain vector entries while keeping conversation history intact.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setDangerModal("reset_brain")}
+                  disabled={isBusy}
+                  className="px-4 py-2 rounded-lg text-xs font-medium bg-error/15 hover:bg-error text-error hover:text-white border border-error/30 transition-colors shrink-0 disabled:opacity-50"
+                >
+                  Clear All Memories
+                </button>
+              </div>
+
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-4 border-t border-error/15">
+                <div>
+                  <h5 className="text-sm font-semibold text-error">Delete Account</h5>
+                  <p className="text-xs text-text-muted">
+                    Permanently removes your account and all stored data.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDeleteConfirmText("");
+                    setDangerModal("delete_account");
+                  }}
+                  disabled={isBusy}
+                  className="px-4 py-2 rounded-lg text-xs font-medium bg-error hover:bg-error/90 text-white transition-colors shrink-0 disabled:opacity-50"
+                >
+                  Delete Account
+                </button>
+              </div>
             </div>
           </div>
         )}
       </div>
+
+      {/* Unsaved Changes Guard Modal */}
+      {pendingTab && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="unsaved-guard-title"
+        >
+          <div className="w-full max-w-md rounded-2xl bg-[#121620] border border-white/10 p-6 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <h3 id="unsaved-guard-title" className="text-base font-bold text-white">
+                Unsaved Changes
+              </h3>
+              <button
+                type="button"
+                onClick={() => setPendingTab(null)}
+                aria-label="Stay on current tab"
+                className="text-text-muted hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-sm text-text-secondary">
+              You have unsaved changes on this tab. Discard them and switch tabs?
+            </p>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setPendingTab(null)}
+                className="px-4 py-2 rounded-lg text-xs font-medium text-text-secondary hover:text-white hover:bg-white/5"
+              >
+                Stay Here
+              </button>
+              <button
+                type="button"
+                onClick={confirmDiscardAndSwitch}
+                className="px-4 py-2 rounded-lg text-xs font-medium bg-error hover:bg-error/90 text-white"
+              >
+                Discard &amp; Switch
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Danger Zone Confirmation Modal */}
+      {dangerModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="danger-modal-title"
+        >
+          <div className="w-full max-w-md rounded-2xl bg-[#121620] border border-error/30 p-6 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <h3 id="danger-modal-title" className="text-base font-bold text-white">
+                {dangerModal === "clear_chats" && "Clear All Chats?"}
+                {dangerModal === "reset_brain" && "Clear All Memories?"}
+                {dangerModal === "delete_account" && "Delete Your Account?"}
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  setDangerModal(null);
+                  setDeleteConfirmText("");
+                }}
+                aria-label="Close confirmation dialog"
+                className="text-text-muted hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-sm text-text-secondary">
+              {dangerModal === "clear_chats" &&
+                "This permanently deletes all conversation history while keeping your saved LYSTRA Brain memories intact."}
+              {dangerModal === "reset_brain" &&
+                "This permanently wipes all saved LYSTRA Brain vector memories while keeping your conversation history intact."}
+              {dangerModal === "delete_account" &&
+                'This permanently deactivates your account and schedules all chats, files, and memory embeddings for deletion. Type "DELETE" below to confirm.'}
+            </p>
+            {dangerModal === "delete_account" && (
+              <input
+                type="text"
+                value={deleteConfirmText}
+                onChange={(e) => setDeleteConfirmText(e.target.value)}
+                placeholder='Type DELETE to confirm'
+                className="w-full bg-black/40 border border-error/40 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-error"
+              />
+            )}
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setDangerModal(null);
+                  setDeleteConfirmText("");
+                }}
+                className="px-4 py-2 rounded-lg text-xs font-medium text-text-secondary hover:text-white hover:bg-white/5"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isBusy || (dangerModal === "delete_account" && deleteConfirmText.trim() !== "DELETE")}
+                onClick={() => void handleConfirmDangerAction()}
+                className="px-4 py-2 rounded-lg text-xs font-medium bg-error hover:bg-error/90 text-white disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                {dangerModal === "clear_chats" && "Clear All Chats"}
+                {dangerModal === "reset_brain" && "Clear All Memories"}
+                {dangerModal === "delete_account" && "Delete Account"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

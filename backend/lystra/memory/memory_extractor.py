@@ -80,6 +80,10 @@ class MemoryExtractor:
         # Fix #6: Length cap before classification to prevent LLM bloat
         message = message[:2000]
 
+        if not self._has_explicit_first_person_declaration(message):
+            logger.info("memory_candidate_dropped", user_id=user_id, reason="no_explicit_first_person_declaration")
+            return None
+
         # Fix #4: Check PII before sending to the LLM to prevent data leaks.
         if self._contains_pii(message):
             logger.info("memory_candidate_dropped", user_id=user_id, reason="pii_matched_before_classification")
@@ -99,7 +103,7 @@ class MemoryExtractor:
             mem_type = MemoryType.IRRELEVANT
 
         # Do not store irrelevant or sensitive information
-        if mem_type in [MemoryType.IRRELEVANT, MemoryType.SENSITIVE, getattr(MemoryType, "DO_NOT_STORE", "DO_NOT_STORE")]:
+        if mem_type in [MemoryType.IRRELEVANT, MemoryType.SENSITIVE, MemoryType.TEMPORARY, getattr(MemoryType, "DO_NOT_STORE", "DO_NOT_STORE")]:
             return None
             
         if self._contains_pii(classification.extracted_fact):
@@ -113,6 +117,9 @@ class MemoryExtractor:
         # Step 2: Explicit-only policy (never persist inferred guesses)
         if classification.source != "explicit":
             logger.info("memory_candidate_dropped", user_id=user_id, reason="inferred_memory_rejected")
+            return None
+        if classification.confidence < 0.90:
+            logger.info("memory_candidate_dropped", user_id=user_id, reason="confidence_below_threshold")
             return None
         source = MemorySource.EXPLICIT
         confidence = self.explicit_confidence
@@ -148,7 +155,7 @@ class MemoryExtractor:
             expires_at=expires_at,
             key=safe_key,
             value=fact, 
-            confidence=confidence,
+            confidence=classification.confidence,
             source=source,
             status=initial_status
         )
@@ -206,6 +213,17 @@ class MemoryExtractor:
             return None
         return fact[:500]
 
+    @staticmethod
+    def _has_explicit_first_person_declaration(text: str) -> bool:
+        """Require a clear user-owned declaration before automatic memory writes."""
+        return bool(re.search(
+            r"(?:\bI(?:\s+(?:am|live|work|prefer|like|love|hate|have|use|study|own|identify|want|plan)|['\u2019]m)\b"
+            r"|\bmy\s+(?:name|job|role|city|country|home|preference|project|goal|degree|company)\b"
+            r"|\bcall\s+me\b|\bremember\s+(?:that\s+)?I\b)",
+            text or "",
+            re.IGNORECASE,
+        ))
+
     async def extract_memory_operations(
         self,
         user_id: str,
@@ -223,6 +241,10 @@ class MemoryExtractor:
 
         cleaned_msg = (message or "").strip()[:2000]
         if len(cleaned_msg) < 4 or self._contains_pii(cleaned_msg):
+            return []
+        explicit_declaration = self._has_explicit_first_person_declaration(cleaned_msg)
+        deletion_request = bool(re.search(r"\b(?:forget|delete|remove)\b", cleaned_msg, re.IGNORECASE))
+        if not explicit_declaration and not deletion_request:
             return []
 
         existing_list = list(existing_memories or [])[:20]
@@ -258,24 +280,25 @@ class MemoryExtractor:
             f'NEW USER MESSAGE:\n"{cleaned_msg}"\n\n'
             f"Allowed types: {allowed_types_str}\n\n"
             "Strict Rules:\n"
-            "1. EXPLICIT FIRST-PERSON FACTS ONLY: Save ONLY durable personal facts, goals, identity, preferences, projects, or explicit corrections that the user explicitly stated about themselves in the first person (e.g., 'My name is ...', 'I live in ...', 'I am applying for ...', 'I prefer ...').\n"
-            "2. NO INFERENCE OR GUESSING: NEVER infer, guess, or extrapolate job titles, programming languages, tech stacks, skills, or countries based on topics, tools, or questions the user merely asks about.\n"
-            "3. NEVER store one-off questions, weather/news/search queries, greetings, math, coding questions, document questions, or UI commands.\n"
+            "1. EXPLICIT FIRST-PERSON FACTS ONLY: Save ONLY durable personal facts, goals, identity, preferences, projects, or explicit corrections the user declares about themselves in first person. A search, question, hypothetical, roleplay, or topic is never a personal fact.\n"
+            "2. NO INFERENCE OR GUESSING: Never infer a role, location, interest, skill, employer, or study status from topics, tools, searches, or questions.\n"
+            "3. NEVER store one-off questions, temporary feelings/states, weather/news/search queries, greetings, math, coding questions, document questions, or UI commands.\n"
             "4. Choose the exact action:\n"
             "   - ADD: brand-new explicit durable fact not already covered by an existing memory.\n"
             "   - UPDATE: user explicitly changed, moved, updated, or contradicted an existing memory (MUST set target_id to that existing memory's id).\n"
             "   - DELETE: user explicitly asked to forget/remove a fact or negated it completely (MUST set target_id to that existing memory's id).\n"
             "5. NEVER re-add a fact already saved in EXISTING SAVED MEMORIES.\n"
-            "6. Choose the most accurate `type` and `importance` (0.4-1.0):\n"
+            "6. For ADD and UPDATE, include source='explicit' and confidence from 0.0 to 1.0. Confidence must be at least 0.90 or emit no operation.\n"
+            "7. Choose the most accurate `type` and `importance` (0.4-1.0):\n"
             "   - identity_name / identity_other (name, city/country, job role): 0.85-0.95\n"
             "   - preference / communication_preference (style, tone, format): 0.75-0.85\n"
             "   - ongoing_project (active project, degree, long-term goal): 0.75-0.85\n"
             "   - useful_context (minor background detail): 0.55-0.70\n"
             "   - recurring_task: 0.55-0.65\n"
             "   - temporary_information (short-term state expiring soon): 0.40-0.55\n"
-            "7. If no explicit personal fact is new/changed/removed, return {\"operations\": []}.\n"
+            "8. If no explicit personal fact is new/changed/removed, return {\"operations\": []}.\n"
             "Output ONLY valid JSON:\n"
-            '{"operations": [{"action": "ADD|UPDATE|DELETE", "target_id": null, "fact": "User ...", "type": "useful_context", "importance": 0.65}]}'
+            '{"operations": [{"action": "ADD|UPDATE|DELETE", "target_id": null, "fact": "User ...", "type": "useful_context", "importance": 0.65, "confidence": 0.95, "source": "explicit"}]}'
         )
         try:
             raw = await asyncio.wait_for(
@@ -335,7 +358,18 @@ class MemoryExtractor:
 
             if action == "DELETE":
                 if target_id and target_id in existing_by_id:
-                    validated_ops.append({"action": "DELETE", "target_id": target_id, "memory": None})
+                    target = existing_by_id[target_id]
+                    if target.source != MemorySource.MANUAL:
+                        validated_ops.append({"action": "DELETE", "target_id": target_id, "memory": None})
+                continue
+
+            if not explicit_declaration or str(entry.get("source") or "").strip().lower() != "explicit":
+                continue
+            try:
+                confidence = float(entry.get("confidence"))
+            except (TypeError, ValueError):
+                continue
+            if not 0.90 <= confidence <= 1.0:
                 continue
 
             fact = self._sanitize_fact_text(entry.get("fact") or entry.get("content"))
@@ -347,6 +381,8 @@ class MemoryExtractor:
                 continue
 
             mem_type = self._parse_memory_type(entry.get("type"))
+            if mem_type == MemoryType.TEMPORARY:
+                continue
             raw_imp = entry.get("importance")
             try:
                 imp = float(raw_imp) if raw_imp is not None else self._default_importance_for_type(mem_type)
@@ -367,13 +403,13 @@ class MemoryExtractor:
                 expires_at=expires_at,
                 key=f"organic_{fact_hash}",
                 value=fact,
-                confidence=0.88 if action == "UPDATE" else 0.85,
+                confidence=confidence,
                 source=MemorySource.EXPLICIT,
                 status=MemoryStatus.UPDATED if action == "UPDATE" else MemoryStatus.ACTIVE,
             )
 
             if action == "UPDATE":
-                if target_id and target_id in existing_by_id:
+                if target_id and target_id in existing_by_id and existing_by_id[target_id].source != MemorySource.MANUAL:
                     validated_ops.append({"action": "UPDATE", "target_id": target_id, "memory": mem_obj})
                 elif fact_norm not in existing_norm:
                     # Graceful downgrade to ADD if LLM missed a valid target_id

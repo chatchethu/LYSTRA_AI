@@ -24,7 +24,7 @@ class MemoryFormatter:
             return ""
 
         lines = []
-        for m in memories[:15]:
+        for m in memories:
             value = self._sanitize(getattr(m, "value", "")).strip()
             if not value:
                 continue
