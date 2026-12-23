@@ -30,6 +30,14 @@ interface ToolPermissionItem {
   requires_approval?: boolean;
 }
 
+interface UserProfile {
+  id: string;
+  email: string;
+  username: string;
+  display_name?: string | null;
+  timezone?: string | null;
+}
+
 function getErrorMessage(err: unknown, fallback: string): string {
   return err instanceof Error && err.message ? err.message : fallback;
 }
@@ -57,15 +65,13 @@ export default function SettingsPage() {
     let active = true;
     Promise.all([
       ApiClient.get<ToolSummary[]>("/api/v1/tools").catch(() => []),
-      ApiClient.get<ToolPermissionItem[]>("/api/v1/tools/permissions/me").catch(() => []),
+      ApiClient.get<{ permissions?: Record<string, string> }>("/api/v1/tools/permissions/me").catch(() => ({ permissions: {} })),
     ]).then(([tools, perms]) => {
       if (!active) return;
       setToolsList(Array.isArray(tools) ? tools : []);
       const map: Record<string, ToolPermissionItem> = {};
-      if (Array.isArray(perms)) {
-        for (const p of perms) {
-          if (p?.tool_name) map[p.tool_name] = p;
-        }
+      for (const [toolName, level] of Object.entries(perms?.permissions || {})) {
+        map[toolName] = { tool_name: toolName, level, is_allowed: true };
       }
       setPermissions(map);
       setToolsLoaded(true);
@@ -79,9 +85,10 @@ export default function SettingsPage() {
     e.preventDefault();
     setIsBusy(true);
     try {
-      const payload: Record<string, string> = {};
-      if (displayName.trim()) payload.display_name = displayName.trim();
-      if (userTimezone.trim()) payload.timezone = userTimezone.trim();
+      const payload: { display_name: string | null; timezone: string | null; password?: string } = {
+        display_name: displayName.trim() || null,
+        timezone: userTimezone.trim() || null,
+      };
       if (newPassword) {
         if (newPassword.length < 8 || newPassword.length > 72) {
           showErrorToast("Password must be between 8 and 72 characters");
@@ -90,7 +97,7 @@ export default function SettingsPage() {
         }
         payload.password = newPassword;
       }
-      const updated = await fetchApi<{ id: string; email: string; username: string }>("/api/v1/auth/me", {
+      const updated = await fetchApi<UserProfile>("/api/v1/auth/me", {
         method: "PATCH",
         body: JSON.stringify(payload),
       });
@@ -106,6 +113,8 @@ export default function SettingsPage() {
       }
       if (updated?.id) {
         login(updated);
+        setDisplayName(updated.display_name || "");
+        setUserTimezone(updated.timezone || "");
       }
       setNewPassword("");
       showToast("Profile updated", "success");
@@ -115,6 +124,33 @@ export default function SettingsPage() {
       setIsBusy(false);
     }
   };
+
+  useEffect(() => {
+    try {
+      const savedDensity = localStorage.getItem("lystra_density");
+      if (savedDensity === "compact" || savedDensity === "comfortable") setDensity(savedDensity);
+    } catch {
+      // Keep the accessible default when storage is unavailable.
+    }
+  }, []);
+
+  useEffect(() => {
+    setDisplayName(user?.display_name || "");
+    setUserTimezone(user?.timezone || "");
+  }, [user?.display_name, user?.timezone]);
+
+  useEffect(() => {
+    let active = true;
+    ApiClient.get<UserProfile>("/api/v1/auth/me")
+      .then((profile) => {
+        if (!active) return;
+        login(profile);
+        setDisplayName(profile.display_name || "");
+        setUserTimezone(profile.timezone || "");
+      })
+      .catch((error: unknown) => console.warn("Failed to load account profile:", error instanceof Error ? error.message : error));
+    return () => { active = false; };
+  }, [login]);
 
   useEffect(() => {
     try {
@@ -252,6 +288,21 @@ export default function SettingsPage() {
       showToast("Chat history deleted", "success");
     } catch (err: unknown) {
       showErrorToast(getErrorMessage(err, "Failed to delete chat history"));
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleDeleteAccount = async () => {
+    const confirmation = window.prompt('This permanently deactivates your account and queues your data for deletion. Type DELETE to continue.');
+    if (confirmation !== "DELETE") return;
+    setIsBusy(true);
+    try {
+      await settingsClient.deleteAccount();
+      clearChat();
+      await logout();
+    } catch (err: unknown) {
+      showErrorToast(getErrorMessage(err, "Failed to delete account"));
     } finally {
       setIsBusy(false);
     }
@@ -539,6 +590,23 @@ export default function SettingsPage() {
                   className="px-4 py-2 rounded-lg text-xs font-medium bg-white/5 hover:bg-error/15 text-text-primary hover:text-error border border-white/10 hover:border-error/30 transition-colors shrink-0 disabled:opacity-50"
                 >
                   Clear Preferences
+                </button>
+              </div>
+
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-4 border-t border-error/20">
+                <div>
+                  <h4 className="text-sm font-semibold text-error">Delete Account</h4>
+                  <p className="text-xs text-text-muted">
+                    Deactivate your account, revoke the current session, and queue stored data for deletion.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleDeleteAccount}
+                  disabled={isBusy}
+                  className="px-4 py-2 rounded-lg text-xs font-medium bg-error/15 hover:bg-error text-error hover:text-white border border-error/30 transition-colors shrink-0 disabled:opacity-50"
+                >
+                  Delete Account
                 </button>
               </div>
 

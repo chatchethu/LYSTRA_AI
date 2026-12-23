@@ -1245,6 +1245,11 @@ Strict contract for `<canvas title="Clear Document Title">...</canvas>`:
                     latency_profile=route.latency_profile,
                 )
 
+        try:
+            generation_temperature = max(0.0, min(2.0, float(user_prefs.get("temperature", 0.4))))
+        except (TypeError, ValueError):
+            generation_temperature = 0.4
+
         return TurnContext(
             understanding=understanding,
             state=state,
@@ -1281,7 +1286,7 @@ Strict contract for `<canvas title="Clear Document Title">...</canvas>`:
             requires_user_profile=bool(tool_route.get("requires_user_profile", tool_route.get("needs_memory", False))),
             reconstructed_query=clean_user_intent,
             router_confidence=router_confidence,
-            temperature=max(0.0, min(2.0, float(user_prefs.get("temperature", 0.4)))),
+            temperature=generation_temperature,
         )
 
     @staticmethod
@@ -2182,7 +2187,7 @@ Strict contract for `<canvas title="Clear Document Title">...</canvas>`:
                         primary_model=ctx.route.selected_model,
                         num_ctx=4096,
                         num_predict=32 if is_acknowledgment else 80,
-                        temperature=0.2 if is_acknowledgment else 0.75,
+                        temperature=ctx.temperature,
                     ):
                         clean_chunk = emoji_limiter.filter_chunk(chunk)
                         if clean_chunk:
@@ -2194,7 +2199,7 @@ Strict contract for `<canvas title="Clear Document Title">...</canvas>`:
                         primary_model=ctx.route.selected_model,
                         num_ctx=4096,
                         num_predict=1500,
-                        temperature=0.3,
+                        temperature=ctx.temperature,
                     ):
                         clean_chunk = emoji_limiter.filter_chunk(chunk)
                         if clean_chunk:
@@ -2488,7 +2493,7 @@ Strict contract for `<canvas title="Clear Document Title">...</canvas>`:
                                 primary_model=ctx.route.selected_model,
                                 num_ctx=4096,
                                 num_predict=1500,
-                                temperature=0.3,
+                                temperature=ctx.temperature,
                             ):
                                 clean_chunk = emoji_limiter.filter_chunk(chunk)
                                 if clean_chunk:
@@ -2499,7 +2504,7 @@ Strict contract for `<canvas title="Clear Document Title">...</canvas>`:
                                 primary_model=ctx.route.selected_model,
                                 num_ctx=4096,
                                 num_predict=2048,
-                                temperature=0.35,
+                                temperature=ctx.temperature,
                             ):
                                 clean_chunk = emoji_limiter.filter_chunk(chunk)
                                 if clean_chunk:
